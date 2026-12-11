@@ -69,7 +69,7 @@ start_server() {
   stop_server
   case $name in
     ferrite)
-      "$ENGINE" run "${run_flags[@]}" ferrite:bench --port "$PORT" --threads "$THREADS" ;;
+      "$ENGINE" run "${run_flags[@]}" ferrite:bench --port "$PORT" --threads "$THREADS" --protected-mode no ;;
     redis)
       "$ENGINE" run "${run_flags[@]}" "$REDIS_IMAGE" redis-server --port "$PORT" \
         --save '' --appendonly no --protected-mode no --io-threads "$THREADS" ;;
