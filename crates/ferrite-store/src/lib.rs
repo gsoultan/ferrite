@@ -9,16 +9,19 @@
 //! accounting, the expiry heap and the counters in step with the map.
 
 use std::cmp::Reverse;
-use std::collections::hash_map::RandomState;
 use std::collections::{BinaryHeap, HashMap};
-use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 pub mod glob;
+pub mod hash;
 
-const SHARDS: usize = 1024;
+pub use hash::KeyHashBuilder;
+
+/// log2 of [`SHARDS`].
+const SHARD_BITS: u32 = 10;
+const SHARDS: usize = 1 << SHARD_BITS;
 
 /// Rough per-entry bookkeeping cost (map slot, Vec headers, Instant),
 /// added to key and value sizes for `used_memory`.
@@ -49,9 +52,20 @@ fn cost(key: &[u8], value: &[u8]) -> usize {
     key.len() + value.len() + ENTRY_OVERHEAD
 }
 
-#[derive(Debug, Default)]
+impl ShardData {
+    fn empty(hasher: KeyHashBuilder) -> Self {
+        ShardData {
+            map: HashMap::with_hasher(hasher),
+            ttl_heap: BinaryHeap::new(),
+            volatile: 0,
+            mem_delta: 0,
+        }
+    }
+}
+
+#[derive(Debug)]
 struct ShardData {
-    map: HashMap<Vec<u8>, Entry>,
+    map: HashMap<Vec<u8>, Entry, KeyHashBuilder>,
     /// Deadlines of keys with a TTL, soonest first. Entries go stale when a
     /// key is deleted or its TTL changes; stale ones are skipped on pop and
     /// the heap is rebuilt when they pile up.
@@ -78,7 +92,7 @@ struct Counters {
 #[derive(Debug, Clone)]
 pub struct Db {
     shards: Arc<[Mutex<ShardData>]>,
-    hasher: RandomState,
+    hasher: KeyHashBuilder,
     counters: Arc<Counters>,
 }
 
@@ -349,18 +363,20 @@ pub enum EvictionPolicy {
 
 impl Db {
     pub fn new() -> Self {
+        let hasher = KeyHashBuilder::random();
         let shards: Vec<_> = (0..SHARDS)
-            .map(|_| Mutex::new(ShardData::default()))
+            .map(|_| Mutex::new(ShardData::empty(hasher)))
             .collect();
         Db {
             shards: shards.into(),
-            hasher: RandomState::new(),
+            hasher,
             counters: Arc::default(),
         }
     }
 
     fn shard_index(&self, key: &[u8]) -> usize {
-        (self.hasher.hash_one(key) as usize) % SHARDS
+        // High bits pick the shard; the map inside uses the low bits.
+        (self.hasher.hash_bytes(key) >> (64 - SHARD_BITS)) as usize
     }
 
     fn lock_index(&self, idx: usize, now: Instant) -> ShardGuard<'_> {
@@ -423,7 +439,8 @@ impl Db {
     pub fn flush(&self) {
         self.for_each_shard(|g| {
             g.flush_mem();
-            let old = std::mem::take(&mut *g.data);
+            let fresh = ShardData::empty(*g.data.map.hasher());
+            let old = std::mem::replace(&mut *g.data, fresh);
             let freed: usize = old.map.iter().map(|(k, e)| cost(k, &e.value)).sum();
             g.counters.used_memory.fetch_sub(freed, Ordering::Relaxed);
             // Free the old map after releasing nothing else; dropping a big

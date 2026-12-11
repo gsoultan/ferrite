@@ -114,8 +114,8 @@ pub static COMMANDS: &[Spec] = &[
     cmd!("flushdb", -1, WRITE, keys::flush),
     cmd!("flushall", -1, WRITE, keys::flush),
     // Connection and server
-    cmd!("ping", -1, 0, admin::ping),
-    cmd!("echo", 2, 0, admin::echo),
+    cmd!("ping", -1, 0, direct admin::ping),
+    cmd!("echo", 2, 0, direct admin::echo),
     cmd!("select", 2, 0, admin::select),
     cmd!("auth", -2, NOAUTH, admin::auth),
     cmd!("hello", -1, NOAUTH, admin::hello),
@@ -313,6 +313,62 @@ mod tests {
     pub(crate) fn server() -> Server {
         let cfg = StartupConfig::default();
         Server::new(Db::new(), Settings::new(&cfg.settings).unwrap(), cfg.port)
+    }
+
+    /// Run `line` many times through the parser and `execute`, the way a
+    /// connection does, and return the allocations of the measured rounds.
+    fn allocations_for(srv: &Server, sess: &mut Session, line: &str) -> u64 {
+        let args: Vec<&str> = line.split(' ').collect();
+        let mut wire = format!("*{}\r\n", args.len());
+        for a in &args {
+            wire.push_str(&format!("${}\r\n{a}\r\n", a.len()));
+        }
+        let wire = wire.into_bytes();
+        let mut parser = ferrite_proto::Parser::new();
+        let mut out = Vec::with_capacity(64 * 1024);
+        let mut round = |out: &mut Vec<u8>| {
+            out.clear();
+            let used = parser.parse_next(&wire).unwrap();
+            assert_eq!(used, wire.len());
+            with_args(&wire, parser.ranges(), |a| {
+                execute(
+                    &mut Ctx {
+                        srv,
+                        sess: &mut *sess,
+                    },
+                    a,
+                    out,
+                )
+            });
+        };
+        // Warm up: create the key, size the buffers, build the lookup table.
+        for _ in 0..10 {
+            round(&mut out);
+        }
+        let before = crate::alloc_count::allocations();
+        for _ in 0..1000 {
+            round(&mut out);
+        }
+        crate::alloc_count::allocations() - before
+    }
+
+    #[test]
+    fn hot_commands_do_not_allocate() {
+        let srv = server();
+        let mut sess = srv.new_session(SocketAddr::from(([127, 0, 0, 1], 1)));
+        for line in [
+            "SET user:1 hello-world",
+            "GET user:1",
+            "GET missing",
+            "INCR counter",
+            "INCRBY counter 5",
+            "DECR counter",
+            "EXISTS user:1 counter",
+            "MGET user:1 counter missing",
+            "PING",
+        ] {
+            assert_eq!(allocations_for(&srv, &mut sess, line), 0, "{line}");
+        }
     }
 
     pub(crate) fn run(srv: &Server, sess: &mut Session, line: &str) -> Frame {

@@ -3,23 +3,25 @@
 use std::sync::atomic::Ordering;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use ferrite_proto::Frame;
+use ferrite_proto::{Frame, reply};
 use ferrite_store::glob;
 
 use super::{COMMANDS, Ctx, is, not_integer, parse_i64, shorten, syntax_error, wrong_args};
 use crate::config::apply_setting;
 
-pub fn ping(_cx: &mut Ctx<'_>, a: &[&[u8]]) -> Frame {
+pub fn ping(_cx: &mut Ctx<'_>, a: &[&[u8]], out: &mut Vec<u8>) {
     match a {
-        [_] => Frame::Simple("PONG".into()),
-        [_, msg] => Frame::Bulk(msg.to_vec()),
-        _ => wrong_args("ping"),
+        [_] => reply::simple(out, "PONG"),
+        [_, msg] => reply::bulk(out, msg),
+        _ => wrong_args("ping").encode(out),
     }
 }
 
-pub fn echo(_cx: &mut Ctx<'_>, a: &[&[u8]]) -> Frame {
-    let [_, msg] = a else { return syntax_error() };
-    Frame::Bulk(msg.to_vec())
+pub fn echo(_cx: &mut Ctx<'_>, a: &[&[u8]], out: &mut Vec<u8>) {
+    match a {
+        [_, msg] => reply::bulk(out, msg),
+        _ => syntax_error().encode(out),
+    }
 }
 
 /// Only database 0 exists for now.

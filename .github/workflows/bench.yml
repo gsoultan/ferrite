@@ -1,0 +1,48 @@
+name: bench
+
+# Compares ferrite with Redis 8, Valkey 9 and Dragonfly on the same runner.
+# Shared CI runners are noisy, so treat these numbers as a regression signal;
+# publishable numbers come from dedicated machines (see bench/matrix.sh).
+on:
+  workflow_dispatch:
+    inputs:
+      threads:
+        description: Server threads for every engine
+        default: "2"
+  pull_request:
+    paths:
+      - "crates/**"
+      - "bench/**"
+      - "Dockerfile"
+      - ".github/workflows/bench.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bench-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  matrix:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install redis-benchmark
+        run: sudo apt-get update -q && sudo apt-get install -y -q redis-tools
+      - name: Run benchmarks
+        env:
+          THREADS: ${{ inputs.threads || '2' }}
+          REQUESTS: "1000000"
+          OUT: bench-results.md
+        run: bench/matrix.sh
+      - name: Publish results
+        if: always()
+        run: test -f bench-results.md && cat bench-results.md >> "$GITHUB_STEP_SUMMARY" || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bench-results
+          path: bench-results.md
+          if-no-files-found: ignore
