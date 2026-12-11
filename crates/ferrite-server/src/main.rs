@@ -1,7 +1,10 @@
 //! Ferrite: a fast in-memory key-value store that speaks the Redis protocol.
 
-#![forbid(unsafe_code)]
+// No unsafe code, except the test-only counting allocator.
+#![deny(unsafe_code)]
 
+#[cfg(test)]
+mod alloc_count;
 mod cmd;
 mod config;
 mod server;
@@ -19,6 +22,10 @@ use ferrite_store::Db;
 
 use crate::config::{Settings, StartupConfig};
 use crate::server::Server;
+
+#[cfg(test)]
+#[global_allocator]
+static ALLOC: alloc_count::Counting = alloc_count::Counting;
 
 /// Flush replies to the socket once this many bytes are queued, so a client
 /// that pipelines many large reads cannot make us buffer without limit.
