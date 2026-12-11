@@ -13,7 +13,8 @@
 #   THREADS   server threads for every engine (default 2)
 #   CPUS      CPUs given to each server container (default THREADS)
 #   MEMORY    memory given to each server container (default 4G)
-#   REQUESTS  requests per test (default 500000)
+#   REQUESTS  requests per test without pipelining (default 500000);
+#             pipelined tests use 10x, so each run lasts long enough to time
 #   CLIENTS   client connections (default 50)
 #   KEYSPACE  random key range (default 100000)
 #   ONLY      space-separated subset of: ferrite redis valkey dragonfly
@@ -34,10 +35,12 @@ KEYSPACE=${KEYSPACE:-100000}
 ONLY=${ONLY:-ferrite redis valkey dragonfly}
 OUT=${OUT:-bench/results-$ENGINE.md}
 PORT=16379
+HOST=127.0.0.1
 
 REDIS_IMAGE=${REDIS_IMAGE:-redis:8}
 VALKEY_IMAGE=${VALKEY_IMAGE:-valkey/valkey:9}
-DRAGONFLY_IMAGE=${DRAGONFLY_IMAGE:-docker.dragonflydb.io/dragonflydb/dragonfly:latest}
+# ghcr.io, because Apple container refuses docker.dragonflydb.io's cross-domain token exchange.
+DRAGONFLY_IMAGE=${DRAGONFLY_IMAGE:-ghcr.io/dragonflydb/dragonfly:latest}
 
 command -v "$ENGINE" >/dev/null || { echo "$ENGINE not found" >&2; exit 1; }
 command -v redis-benchmark >/dev/null || { echo "redis-benchmark not found" >&2; exit 1; }
@@ -57,6 +60,21 @@ if [ "$ENGINE" = container ]; then
 else
   run_flags+=(--cpus "$CPUS" --ulimit memlock=-1)
 fi
+
+# Prints the first IPv4 address found in `container inspect` JSON.
+FIND_IP='
+import json, re, sys
+def walk(v):
+    if isinstance(v, dict):
+        for x in v.values(): yield from walk(x)
+    elif isinstance(v, list):
+        for x in v: yield from walk(x)
+    elif isinstance(v, str):
+        m = re.fullmatch(r"(\d+\.\d+\.\d+\.\d+)(/\d+)?", v)
+        if m and not v.startswith(("127.", "0.")) and not v.endswith(".1/24") and m.group(2):
+            yield m.group(1)
+print(next(walk(json.load(sys.stdin)), ""))
+'
 
 stop_server() {
   "$ENGINE" stop ferrite-bench-server >/dev/null 2>&1 || true
@@ -80,8 +98,15 @@ start_server() {
       "$ENGINE" run "${run_flags[@]}" "$DRAGONFLY_IMAGE" --port "$PORT" \
         --proactor_threads "$THREADS" --dbfilename "" ${DRAGONFLY_ARGS:-} ;;
   esac >/dev/null
+  HOST=127.0.0.1
+  if [ "$ENGINE" = container ]; then
+    # Talk to the container's own address: Apple container's port forwarding
+    # caps every server at the same rate and hides the differences.
+    HOST=$(container inspect ferrite-bench-server | python3 -c "$FIND_IP" 2>/dev/null || true)
+    HOST=${HOST:-127.0.0.1}
+  fi
   for _ in $(seq 1 100); do
-    redis-cli -p "$PORT" ping 2>/dev/null | grep -q PONG && return 0
+    redis-cli -h "$HOST" -p "$PORT" ping 2>/dev/null | grep -q PONG && return 0
     sleep 0.2
   done
   echo "$name did not start; its log:" >&2
@@ -91,7 +116,9 @@ start_server() {
 
 # One redis-benchmark run; prints requests per second.
 rps() {
-  redis-benchmark -p "$PORT" -n "$REQUESTS" -c "$CLIENTS" -r "$KEYSPACE" --threads 2 -q "$@" \
+  local n=$REQUESTS
+  case " $* " in *" -P 16 "*) n=$((REQUESTS * 10)) ;; esac
+  redis-benchmark -h "$HOST" -p "$PORT" -n "$n" -c "$CLIENTS" -r "$KEYSPACE" --threads 2 -q "$@" \
     | tr '\r' '\n' | grep -o '[0-9.]* requests per second' | tail -1 | awk '{print int($1)}'
 }
 
@@ -106,7 +133,7 @@ done
 for name in $ONLY; do
   echo "Benchmarking $name..."
   start_server "$name"
-  info=$(redis-cli -p "$PORT" info server | tr -d '\r')
+  info=$(redis-cli -h "$HOST" -p "$PORT" info server | tr -d '\r')
   version=""
   if [ "$name" != ferrite ]; then
     for field in dragonfly_version valkey_version redis_version; do
@@ -116,7 +143,7 @@ for name in $ONLY; do
   row="| $name ${version:-} |"
   for p in 1 16; do
     for t in "${tests[@]}"; do
-      redis-cli -p "$PORT" flushall >/dev/null
+      redis-cli -h "$HOST" -p "$PORT" flushall >/dev/null
       # GET tests read keys the matching SET wrote.
       case ${t%%:*} in GET*) rps ${t#*:} -P 16 -t set >/dev/null ;; esac
       # shellcheck disable=SC2086
