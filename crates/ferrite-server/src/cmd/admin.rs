@@ -251,8 +251,7 @@ pub fn config(cx: &mut Ctx<'_>, a: &[Vec<u8>]) -> Frame {
         }
         // All or nothing: apply every pair to a copy, then store it.
         let mut next = cx.srv.settings.snapshot();
-        for pair in args.chunks_exact(2) {
-            let [name, value] = pair else { continue };
+        for [name, value] in args.as_chunks::<2>().0 {
             let name = String::from_utf8_lossy(name).to_ascii_lowercase();
             let value = String::from_utf8_lossy(value);
             if let Err(e) = apply_setting(&mut next, &name, &value) {
