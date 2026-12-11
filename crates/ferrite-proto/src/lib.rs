@@ -6,8 +6,6 @@
 
 #![forbid(unsafe_code)]
 
-use std::io::Write;
-
 /// A value that can be sent back to a client.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Frame {
@@ -36,21 +34,14 @@ impl Frame {
     /// Append the wire encoding of this frame to `out`.
     pub fn encode(&self, out: &mut Vec<u8>) {
         match self {
-            Frame::Simple(s) => encode_line(out, b'+', s),
-            Frame::Error(s) => encode_line(out, b'-', s),
-            Frame::Integer(n) => {
-                // Writing into a Vec cannot fail.
-                let _ = write!(out, ":{n}\r\n");
-            }
-            Frame::Bulk(b) => {
-                let _ = write!(out, "${}\r\n", b.len());
-                out.extend_from_slice(b);
-                out.extend_from_slice(b"\r\n");
-            }
-            Frame::Null => out.extend_from_slice(b"$-1\r\n"),
+            Frame::Simple(s) => reply::simple(out, s),
+            Frame::Error(s) => reply::error(out, s),
+            Frame::Integer(n) => reply::int(out, *n),
+            Frame::Bulk(b) => reply::bulk(out, b),
+            Frame::Null => reply::null(out),
             Frame::NullArray => out.extend_from_slice(b"*-1\r\n"),
             Frame::Array(items) => {
-                let _ = write!(out, "*{}\r\n", items.len());
+                reply::array_len(out, items.len());
                 for item in items {
                     item.encode(out);
                 }
@@ -59,16 +50,52 @@ impl Frame {
     }
 }
 
-/// Simple strings and errors are one line on the wire, so CR and LF inside
-/// them would let a client forge extra replies. Replace them with spaces,
-/// as Redis does.
-fn encode_line(out: &mut Vec<u8>, prefix: u8, s: &str) {
-    out.push(prefix);
-    out.extend(
-        s.bytes()
-            .map(|b| if b == b'\r' || b == b'\n' { b' ' } else { b }),
-    );
-    out.extend_from_slice(b"\r\n");
+/// Write replies straight into an output buffer, with no intermediate
+/// [`Frame`] and no heap allocation (beyond growing `out`).
+pub mod reply {
+    use std::io::Write;
+
+    pub fn ok(out: &mut Vec<u8>) {
+        out.extend_from_slice(b"+OK\r\n");
+    }
+
+    pub fn simple(out: &mut Vec<u8>, s: &str) {
+        line(out, b'+', s);
+    }
+
+    /// An error line. CR and LF are replaced so client text echoed in an
+    /// error cannot forge extra replies.
+    pub fn error(out: &mut Vec<u8>, s: &str) {
+        line(out, b'-', s);
+    }
+
+    pub fn int(out: &mut Vec<u8>, n: i64) {
+        // Writing into a Vec cannot fail.
+        let _ = write!(out, ":{n}\r\n");
+    }
+
+    pub fn bulk(out: &mut Vec<u8>, b: &[u8]) {
+        let _ = write!(out, "${}\r\n", b.len());
+        out.extend_from_slice(b);
+        out.extend_from_slice(b"\r\n");
+    }
+
+    pub fn null(out: &mut Vec<u8>) {
+        out.extend_from_slice(b"$-1\r\n");
+    }
+
+    pub fn array_len(out: &mut Vec<u8>, n: usize) {
+        let _ = write!(out, "*{n}\r\n");
+    }
+
+    fn line(out: &mut Vec<u8>, prefix: u8, s: &str) {
+        out.push(prefix);
+        out.extend(
+            s.bytes()
+                .map(|b| if b == b'\r' || b == b'\n' { b' ' } else { b }),
+        );
+        out.extend_from_slice(b"\r\n");
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -84,25 +111,24 @@ pub const MAX_ARGS: usize = 1024 * 1024;
 pub const MAX_BULK_LEN: usize = 512 * 1024 * 1024; // same as Redis' proto-max-bulk-len
 pub const MAX_INLINE_LEN: usize = 64 * 1024;
 
-/// A command whose arguments have only partly arrived.
-#[derive(Debug, Default)]
-struct Partial {
-    /// Arguments still expected.
-    remaining: usize,
-    /// `(start, end)` byte ranges of the arguments parsed so far.
-    args: Vec<(usize, usize)>,
-    /// Where parsing resumes.
-    pos: usize,
-}
-
-/// A resumable RESP parser.
+/// A resumable, allocation-free RESP parser.
 ///
 /// Feed it the unconsumed part of the connection buffer, which must start
 /// at the same byte each time until a command completes. A command that
 /// arrives over many reads is parsed once in total, not once per read.
+///
+/// Arguments are reported as byte ranges into that buffer, kept in a vector
+/// the parser reuses, so steady-state parsing allocates nothing.
 #[derive(Debug, Default)]
 pub struct Parser {
-    partial: Option<Partial>,
+    /// `(start, end)` byte ranges of the arguments parsed so far.
+    ranges: Vec<(usize, usize)>,
+    /// Arguments still expected for the command in progress.
+    remaining: usize,
+    /// Where parsing resumes.
+    pos: usize,
+    /// True while a multi-bulk command is half received.
+    active: bool,
 }
 
 impl Parser {
@@ -112,60 +138,76 @@ impl Parser {
 
     /// True while a multi-bulk command is half received.
     pub fn in_progress(&self) -> bool {
-        self.partial.is_some()
+        self.active
+    }
+
+    /// Argument ranges of the command the last successful
+    /// [`parse_next`](Self::parse_next) found, relative to the buffer it was given.
+    pub fn ranges(&self) -> &[(usize, usize)] {
+        &self.ranges
     }
 
     /// Try to parse one command from the start of `buf`.
     ///
-    /// On success returns the arguments and how many bytes were consumed.
-    pub fn parse(&mut self, buf: &[u8]) -> Result<(Vec<Vec<u8>>, usize), ParseError> {
-        let mut st = match self.partial.take() {
-            Some(st) => st,
-            None => {
-                let Some(&first) = buf.first() else {
-                    return Err(ParseError::Incomplete);
-                };
-                if first != b'*' {
-                    return parse_inline(buf);
-                }
-                let (count, pos) = read_int_line(buf, 1)?;
-                if count <= 0 {
-                    // `*0` and `*-1` are empty commands; skip them.
-                    return Ok((Vec::new(), pos));
-                }
-                let count = usize::try_from(count).unwrap_or(usize::MAX);
-                if count > MAX_ARGS {
-                    return Err(ParseError::Invalid("invalid multibulk length".into()));
-                }
-                Partial {
-                    remaining: count,
-                    args: Vec::with_capacity(count.min(64)),
-                    pos,
-                }
+    /// On success returns how many bytes it used; the arguments are then in
+    /// [`ranges`](Self::ranges). An empty command (`*0`, a blank line) gives
+    /// no ranges.
+    pub fn parse_next(&mut self, buf: &[u8]) -> Result<usize, ParseError> {
+        if !self.active {
+            self.ranges.clear();
+            let Some(&first) = buf.first() else {
+                return Err(ParseError::Incomplete);
+            };
+            if first != b'*' {
+                return parse_inline(buf, &mut self.ranges);
             }
-        };
-
-        while st.remaining > 0 {
-            match parse_bulk(buf, st.pos) {
-                Ok((start, end, next)) => {
-                    st.args.push((start, end));
-                    st.pos = next;
-                    st.remaining -= 1;
-                }
-                Err(ParseError::Incomplete) => {
-                    self.partial = Some(st);
-                    return Err(ParseError::Incomplete);
-                }
-                Err(e) => return Err(e),
+            let (count, pos) = read_int_line(buf, 1)?;
+            if count <= 0 {
+                // `*0` and `*-1` are empty commands; skip them.
+                return Ok(pos);
             }
+            let count = usize::try_from(count).unwrap_or(usize::MAX);
+            if count > MAX_ARGS {
+                return Err(ParseError::Invalid("invalid multibulk length".into()));
+            }
+            self.remaining = count;
+            self.pos = pos;
+            self.active = true;
         }
 
-        let args = st
-            .args
+        while self.remaining > 0 {
+            match parse_bulk(buf, self.pos) {
+                Ok((start, end, next)) => {
+                    self.ranges.push((start, end));
+                    self.pos = next;
+                    self.remaining -= 1;
+                }
+                Err(e) => {
+                    if e != ParseError::Incomplete {
+                        self.active = false;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        self.active = false;
+        // Do not keep a huge range vector around after one giant command.
+        if self.ranges.capacity() > 4096 && self.ranges.len() <= 64 {
+            self.ranges.shrink_to(64);
+        }
+        Ok(self.pos)
+    }
+
+    /// Like [`parse_next`](Self::parse_next), but returns owned arguments.
+    /// Convenient for tests and tools; the server uses `parse_next`.
+    pub fn parse(&mut self, buf: &[u8]) -> Result<(Vec<Vec<u8>>, usize), ParseError> {
+        let used = self.parse_next(buf)?;
+        let args = self
+            .ranges
             .iter()
             .map(|&(s, e)| buf.get(s..e).map(<[u8]>::to_vec).unwrap_or_default())
             .collect();
-        Ok((args, st.pos))
+        Ok((args, used))
     }
 }
 
@@ -206,7 +248,7 @@ fn printable(b: u8) -> char {
 }
 
 /// Parse a space-separated inline command terminated by `\n` or `\r\n`.
-fn parse_inline(buf: &[u8]) -> Result<(Vec<Vec<u8>>, usize), ParseError> {
+fn parse_inline(buf: &[u8], ranges: &mut Vec<(usize, usize)>) -> Result<usize, ParseError> {
     let nl = match buf.iter().position(|&b| b == b'\n') {
         Some(i) => i,
         None if buf.len() > MAX_INLINE_LEN => {
@@ -214,14 +256,26 @@ fn parse_inline(buf: &[u8]) -> Result<(Vec<Vec<u8>>, usize), ParseError> {
         }
         None => return Err(ParseError::Incomplete),
     };
-    let line = buf.get(..nl).unwrap_or_default();
-    let line = line.strip_suffix(b"\r").unwrap_or(line);
-    let args = line
-        .split(|b| b.is_ascii_whitespace())
-        .filter(|s| !s.is_empty())
-        .map(<[u8]>::to_vec)
-        .collect();
-    Ok((args, nl + 1))
+    let line_end = if nl > 0 && buf.get(nl - 1) == Some(&b'\r') {
+        nl - 1
+    } else {
+        nl
+    };
+    let mut start = None;
+    for (i, b) in buf.iter().enumerate().take(line_end) {
+        match (b.is_ascii_whitespace(), start) {
+            (false, None) => start = Some(i),
+            (true, Some(s)) => {
+                ranges.push((s, i));
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(s) = start {
+        ranges.push((s, line_end));
+    }
+    Ok(nl + 1)
 }
 
 /// Read an integer terminated by CRLF starting at `start`.
