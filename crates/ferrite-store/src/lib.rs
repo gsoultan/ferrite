@@ -132,6 +132,36 @@ impl ShardGuard<'_> {
         }
     }
 
+    /// Store a copy of `value` under `key` with the given deadline, reusing
+    /// the existing key and value buffers when the key is already present.
+    /// Overwriting a key with a value no longer than its old one allocates
+    /// nothing.
+    pub fn put(&mut self, key: &[u8], value: &[u8], expires_at: Option<Instant>) {
+        let now = self.now;
+        if let Some(e) = self.data.map.get_mut(key) {
+            if e.is_expired(now) {
+                self.counters.expired_keys.fetch_add(1, Ordering::Relaxed);
+            }
+            let before = isize::try_from(e.value.len()).unwrap_or(isize::MAX);
+            e.value.clear();
+            e.value.extend_from_slice(value);
+            let after = isize::try_from(e.value.len()).unwrap_or(isize::MAX);
+            let had_ttl = e.expires_at.is_some();
+            e.expires_at = expires_at;
+            match (had_ttl, expires_at) {
+                (false, Some(_)) => self.data.volatile += 1,
+                (true, None) => self.data.volatile = self.data.volatile.saturating_sub(1),
+                _ => {}
+            }
+            self.add_mem(after - before);
+            if let Some(t) = expires_at {
+                self.push_deadline(t, key.to_vec());
+            }
+            return;
+        }
+        self.insert(key.to_vec(), value.to_vec(), expires_at);
+    }
+
     /// Remove `key`. Returns the entry if it was live.
     pub fn remove(&mut self, key: &[u8]) -> Option<Entry> {
         let e = self.data.map.remove(key)?;

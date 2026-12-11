@@ -14,7 +14,7 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-use ferrite_proto::{Frame, MAX_BULK_LEN, ParseError, Parser};
+use ferrite_proto::{Frame, MAX_BULK_LEN, ParseError, Parser, reply};
 use ferrite_store::Db;
 
 use crate::config::{Settings, StartupConfig};
@@ -181,9 +181,16 @@ fn spawn_expiry_sweeper(db: Db) {
 
 /// Lines a browser sends when a web page POSTs to this port. Redis closes
 /// such connections to stop cross-protocol attacks; so do we.
-fn looks_like_http(args: &[Vec<u8>]) -> bool {
+fn looks_like_http(args: &[&[u8]]) -> bool {
     args.first()
         .is_some_and(|a| a.eq_ignore_ascii_case(b"POST") || a.eq_ignore_ascii_case(b"Host:"))
+}
+
+/// What the connection loop does after one command ran.
+enum Step {
+    Continue,
+    Quit,
+    Drop,
 }
 
 /// Serve one client connection until it disconnects.
@@ -216,32 +223,40 @@ async fn handle_client(
         let mut commands = 0u64;
         loop {
             let pending = buf.get(consumed..).unwrap_or_default();
-            match parser.parse(pending) {
-                Ok((args, used)) => {
+            match parser.parse_next(pending) {
+                Ok(used) => {
                     consumed += used;
-                    if args.is_empty() {
+                    if parser.ranges().is_empty() {
                         continue;
                     }
-                    if looks_like_http(&args) {
-                        return Ok(());
-                    }
                     commands += 1;
-                    if args
-                        .first()
-                        .is_some_and(|a| a.eq_ignore_ascii_case(b"QUIT"))
-                    {
-                        Frame::ok().encode(&mut out);
-                        quit = true;
-                        break;
-                    }
-                    cmd::execute(
-                        &mut cmd::Ctx {
+                    // Arguments are slices of the read buffer: no copies.
+                    let step = cmd::with_args(pending, parser.ranges(), |args| {
+                        if looks_like_http(args) {
+                            return Step::Drop;
+                        }
+                        if args
+                            .first()
+                            .is_some_and(|a| a.eq_ignore_ascii_case(b"QUIT"))
+                        {
+                            reply::ok(&mut out);
+                            return Step::Quit;
+                        }
+                        let mut cx = cmd::Ctx {
                             srv,
                             sess: &mut sess,
-                        },
-                        &args,
-                    )
-                    .encode(&mut out);
+                        };
+                        cmd::execute(&mut cx, args, &mut out);
+                        Step::Continue
+                    });
+                    match step {
+                        Step::Continue => {}
+                        Step::Quit => {
+                            quit = true;
+                            break;
+                        }
+                        Step::Drop => return Ok(()),
+                    }
                     if out.len() >= OUTPUT_FLUSH_BYTES {
                         socket.write_all(&out).await?;
                         out.clear();

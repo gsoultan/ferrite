@@ -1,6 +1,6 @@
 //! Key-space and TTL commands.
 
-use ferrite_proto::Frame;
+use ferrite_proto::{Frame, reply};
 
 use super::{
     Ctx, Deadline, TimeUnit, deadline, invalid_expire, is, ms_until, not_integer, parse_i64,
@@ -15,25 +15,31 @@ fn bulk_array(items: Vec<Vec<u8>>) -> Frame {
     Frame::Array(items.into_iter().map(Frame::Bulk).collect())
 }
 
-pub fn del(cx: &mut Ctx<'_>, a: &[Vec<u8>]) -> Frame {
-    let keys = a.get(1..).unwrap_or_default();
-    let mut m = cx.srv.db.lock_many(keys.iter().map(Vec::as_slice));
-    let removed = keys
-        .iter()
-        .filter(|k| m.shard(k).is_some_and(|g| g.remove(k).is_some()))
-        .count();
-    int(removed)
+pub fn del(cx: &mut Ctx<'_>, a: &[&[u8]], out: &mut Vec<u8>) {
+    let removed = match a {
+        // One key: lock just its shard, no bookkeeping.
+        [_, key] => usize::from(cx.srv.db.lock(key).remove(key).is_some()),
+        _ => {
+            let keys = a.get(1..).unwrap_or_default();
+            let mut m = cx.srv.db.lock_many(keys.iter().copied());
+            keys.iter()
+                .filter(|k| m.shard(k).is_some_and(|g| g.remove(k).is_some()))
+                .count()
+        }
+    };
+    reply::int(out, i64::try_from(removed).unwrap_or(i64::MAX));
 }
 
-pub fn exists(cx: &mut Ctx<'_>, a: &[Vec<u8>]) -> Frame {
+pub fn exists(cx: &mut Ctx<'_>, a: &[&[u8]], out: &mut Vec<u8>) {
     let keys = a.get(1..).unwrap_or_default();
-    int(keys
+    let n = keys
         .iter()
         .filter(|k| cx.srv.db.lock(k).contains(k))
-        .count())
+        .count();
+    reply::int(out, i64::try_from(n).unwrap_or(i64::MAX));
 }
 
-pub fn type_(cx: &mut Ctx<'_>, a: &[Vec<u8>]) -> Frame {
+pub fn type_(cx: &mut Ctx<'_>, a: &[&[u8]]) -> Frame {
     let [_, key] = a else { return syntax_error() };
     let kind = if cx.srv.db.lock(key).contains(key) {
         "string"
@@ -43,11 +49,11 @@ pub fn type_(cx: &mut Ctx<'_>, a: &[Vec<u8>]) -> Frame {
     Frame::Simple(kind.into())
 }
 
-fn rename_with(cx: &mut Ctx<'_>, a: &[Vec<u8>], nx: bool) -> Frame {
+fn rename_with(cx: &mut Ctx<'_>, a: &[&[u8]], nx: bool) -> Frame {
     let [_, src, dst] = a else {
         return syntax_error();
     };
-    let mut m = cx.srv.db.lock_many([src.as_slice(), dst.as_slice()]);
+    let mut m = cx.srv.db.lock_many([*src, *dst]);
     let Some(exists) = m.shard(src).map(|g| g.contains(src)) else {
         return Frame::err("ERR no such key");
     };
@@ -64,21 +70,21 @@ fn rename_with(cx: &mut Ctx<'_>, a: &[Vec<u8>], nx: bool) -> Frame {
         return Frame::err("ERR no such key");
     };
     if let Some(g) = m.shard(dst) {
-        g.insert(dst.clone(), entry.value().to_vec(), entry.expires_at());
+        g.insert(dst.to_vec(), entry.value().to_vec(), entry.expires_at());
     }
     if nx { Frame::Integer(1) } else { Frame::ok() }
 }
 
-pub fn rename(cx: &mut Ctx<'_>, a: &[Vec<u8>]) -> Frame {
+pub fn rename(cx: &mut Ctx<'_>, a: &[&[u8]]) -> Frame {
     rename_with(cx, a, false)
 }
 
-pub fn renamenx(cx: &mut Ctx<'_>, a: &[Vec<u8>]) -> Frame {
+pub fn renamenx(cx: &mut Ctx<'_>, a: &[&[u8]]) -> Frame {
     rename_with(cx, a, true)
 }
 
 /// EXPIRE / PEXPIRE / EXPIREAT / PEXPIREAT key n [NX | XX | GT | LT]
-fn expire_with(cx: &mut Ctx<'_>, a: &[Vec<u8>], unit: TimeUnit, name: &str) -> Frame {
+fn expire_with(cx: &mut Ctx<'_>, a: &[&[u8]], unit: TimeUnit, name: &str) -> Frame {
     let [_, key, amount, opts @ ..] = a else {
         return syntax_error();
     };
@@ -141,23 +147,23 @@ fn expire_with(cx: &mut Ctx<'_>, a: &[Vec<u8>], unit: TimeUnit, name: &str) -> F
     Frame::Integer(1)
 }
 
-pub fn expire(cx: &mut Ctx<'_>, a: &[Vec<u8>]) -> Frame {
+pub fn expire(cx: &mut Ctx<'_>, a: &[&[u8]]) -> Frame {
     expire_with(cx, a, TimeUnit::RelSeconds, "expire")
 }
 
-pub fn pexpire(cx: &mut Ctx<'_>, a: &[Vec<u8>]) -> Frame {
+pub fn pexpire(cx: &mut Ctx<'_>, a: &[&[u8]]) -> Frame {
     expire_with(cx, a, TimeUnit::RelMillis, "pexpire")
 }
 
-pub fn expireat(cx: &mut Ctx<'_>, a: &[Vec<u8>]) -> Frame {
+pub fn expireat(cx: &mut Ctx<'_>, a: &[&[u8]]) -> Frame {
     expire_with(cx, a, TimeUnit::UnixSeconds, "expireat")
 }
 
-pub fn pexpireat(cx: &mut Ctx<'_>, a: &[Vec<u8>]) -> Frame {
+pub fn pexpireat(cx: &mut Ctx<'_>, a: &[&[u8]]) -> Frame {
     expire_with(cx, a, TimeUnit::UnixMillis, "pexpireat")
 }
 
-pub fn persist(cx: &mut Ctx<'_>, a: &[Vec<u8>]) -> Frame {
+pub fn persist(cx: &mut Ctx<'_>, a: &[&[u8]]) -> Frame {
     let [_, key] = a else { return syntax_error() };
     let mut g = cx.srv.db.lock(key);
     let has_ttl = g.get(key).is_some_and(|e| e.expires_at().is_some());
@@ -177,7 +183,7 @@ fn pttl_of(cx: &mut Ctx<'_>, key: &[u8]) -> i64 {
     }
 }
 
-pub fn ttl(cx: &mut Ctx<'_>, a: &[Vec<u8>]) -> Frame {
+pub fn ttl(cx: &mut Ctx<'_>, a: &[&[u8]]) -> Frame {
     let [_, key] = a else { return syntax_error() };
     let ms = pttl_of(cx, key);
     // Redis rounds to the nearest second.
@@ -188,12 +194,12 @@ pub fn ttl(cx: &mut Ctx<'_>, a: &[Vec<u8>]) -> Frame {
     })
 }
 
-pub fn pttl(cx: &mut Ctx<'_>, a: &[Vec<u8>]) -> Frame {
+pub fn pttl(cx: &mut Ctx<'_>, a: &[&[u8]]) -> Frame {
     let [_, key] = a else { return syntax_error() };
     Frame::Integer(pttl_of(cx, key))
 }
 
-pub fn expiretime(cx: &mut Ctx<'_>, a: &[Vec<u8>]) -> Frame {
+pub fn expiretime(cx: &mut Ctx<'_>, a: &[&[u8]]) -> Frame {
     let [_, key] = a else { return syntax_error() };
     let ms = pttl_of(cx, key);
     Frame::Integer(if ms < 0 {
@@ -203,7 +209,7 @@ pub fn expiretime(cx: &mut Ctx<'_>, a: &[Vec<u8>]) -> Frame {
     })
 }
 
-pub fn pexpiretime(cx: &mut Ctx<'_>, a: &[Vec<u8>]) -> Frame {
+pub fn pexpiretime(cx: &mut Ctx<'_>, a: &[&[u8]]) -> Frame {
     let [_, key] = a else { return syntax_error() };
     let ms = pttl_of(cx, key);
     Frame::Integer(if ms < 0 {
@@ -213,7 +219,7 @@ pub fn pexpiretime(cx: &mut Ctx<'_>, a: &[Vec<u8>]) -> Frame {
     })
 }
 
-pub fn keys(cx: &mut Ctx<'_>, a: &[Vec<u8>]) -> Frame {
+pub fn keys(cx: &mut Ctx<'_>, a: &[&[u8]]) -> Frame {
     let [_, pattern] = a else {
         return syntax_error();
     };
@@ -221,7 +227,7 @@ pub fn keys(cx: &mut Ctx<'_>, a: &[Vec<u8>]) -> Frame {
 }
 
 /// SCAN cursor [MATCH pattern] [COUNT n] [TYPE type]
-pub fn scan(cx: &mut Ctx<'_>, a: &[Vec<u8>]) -> Frame {
+pub fn scan(cx: &mut Ctx<'_>, a: &[&[u8]]) -> Frame {
     let [_, cursor, opts @ ..] = a else {
         return syntax_error();
     };
@@ -239,7 +245,7 @@ pub fn scan(cx: &mut Ctx<'_>, a: &[Vec<u8>]) -> Frame {
             return syntax_error();
         };
         if is(o, "MATCH") {
-            pattern = Some(v.as_slice());
+            pattern = Some(*v);
         } else if is(o, "COUNT") {
             // COUNT is only a hint; each step returns one shard.
             if !parse_i64(v).is_some_and(|n| n > 0) {
@@ -259,16 +265,16 @@ pub fn scan(cx: &mut Ctx<'_>, a: &[Vec<u8>]) -> Frame {
     ])
 }
 
-pub fn randomkey(cx: &mut Ctx<'_>, _a: &[Vec<u8>]) -> Frame {
+pub fn randomkey(cx: &mut Ctx<'_>, _a: &[&[u8]]) -> Frame {
     let seed = cx.sess.next_random();
     cx.srv.db.random_key(seed).map_or(Frame::Null, Frame::Bulk)
 }
 
-pub fn dbsize(cx: &mut Ctx<'_>, _a: &[Vec<u8>]) -> Frame {
+pub fn dbsize(cx: &mut Ctx<'_>, _a: &[&[u8]]) -> Frame {
     int(cx.srv.db.len())
 }
 
-pub fn flush(cx: &mut Ctx<'_>, a: &[Vec<u8>]) -> Frame {
+pub fn flush(cx: &mut Ctx<'_>, a: &[&[u8]]) -> Frame {
     match a.get(1..).unwrap_or_default() {
         [] => {}
         [mode] if is(mode, "ASYNC") || is(mode, "SYNC") => {}
