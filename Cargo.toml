@@ -20,6 +20,13 @@ unsafe_op_in_unsafe_fn = "deny"
 
 [workspace.lints.clippy]
 undocumented_unsafe_blocks = "deny"
+# No panics reachable from client input (PRD rule T7). Tests may still unwrap;
+# see clippy.toml.
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
 
 [profile.release]
 lto = "fat"
