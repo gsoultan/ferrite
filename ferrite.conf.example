@@ -1,0 +1,26 @@
+# Example ferrite configuration. Start with: ferrite ferrite.conf
+# Every line can also be given as a flag, e.g. --port 7000.
+
+# Address and port to listen on.
+bind 127.0.0.1
+port 6380
+
+# Worker threads. Defaults to the number of CPUs.
+# threads 4
+
+# Require clients to AUTH with this password.
+# requirepass change-me
+
+# Refuse non-local clients while no password is set.
+protected-mode yes
+
+# Maximum number of connected clients.
+maxclients 10000
+
+# Memory limit for keys and values (0 = no limit). Units: kb, mb, gb.
+# maxmemory 2gb
+
+# What to do at the limit: noeviction (refuse writes), allkeys-random,
+# volatile-ttl. allkeys-lru/lfu and volatile-lru/lfu/random are accepted
+# too, but behave like allkeys-random / volatile-ttl in this version.
+maxmemory-policy noeviction

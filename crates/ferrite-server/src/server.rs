@@ -1,0 +1,74 @@
+//! State shared by all connections, and the per-connection session.
+
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::Instant;
+
+use ferrite_store::Db;
+
+use crate::config::Settings;
+
+/// Everything a command handler may need that outlives one connection.
+#[derive(Debug)]
+pub struct Server {
+    pub db: Db,
+    pub settings: Settings,
+    pub stats: Stats,
+    pub started: Instant,
+    pub port: u16,
+    next_client_id: AtomicU64,
+}
+
+#[derive(Debug, Default)]
+pub struct Stats {
+    pub connected_clients: AtomicUsize,
+    pub total_connections: AtomicU64,
+    pub rejected_connections: AtomicU64,
+    pub total_commands: AtomicU64,
+}
+
+impl Server {
+    pub fn new(db: Db, settings: Settings, port: u16) -> Self {
+        Server {
+            db,
+            settings,
+            stats: Stats::default(),
+            started: Instant::now(),
+            port,
+            next_client_id: AtomicU64::new(1),
+        }
+    }
+
+    pub fn new_session(&self, peer: SocketAddr) -> Session {
+        let id = self.next_client_id.fetch_add(1, Ordering::Relaxed);
+        Session {
+            id,
+            peer,
+            name: None,
+            authenticated: !self.settings.has_password(),
+            rng: id.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1,
+        }
+    }
+}
+
+/// Per-connection state.
+#[derive(Debug)]
+pub struct Session {
+    pub id: u64,
+    pub peer: SocketAddr,
+    pub name: Option<Vec<u8>>,
+    pub authenticated: bool,
+    rng: u64,
+}
+
+impl Session {
+    /// A cheap pseudo-random number (xorshift), for RANDOMKEY and eviction.
+    pub fn next_random(&mut self) -> u64 {
+        let mut x = self.rng;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.rng = x;
+        x
+    }
+}
