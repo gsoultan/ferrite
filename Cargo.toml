@@ -1,7 +1,33 @@
-[package]
-name = "ferrite"
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
+license = "TBD"
+repository = "https://github.com/gsoultan/ferrite"
 
-[dependencies]
+[workspace.dependencies]
+ferrite-proto = { path = "crates/ferrite-proto" }
+ferrite-store = { path = "crates/ferrite-store" }
+ferrite-io = { path = "crates/ferrite-io" }
+# Temporary: the server still runs on tokio until ferrite-io's own reactor beats it.
 tokio = { version = "1.54.1", features = ["full"] }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+# No panics reachable from client input (PRD rule T7). Tests may still unwrap;
+# see clippy.toml.
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1

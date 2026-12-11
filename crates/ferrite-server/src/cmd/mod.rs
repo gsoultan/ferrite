@@ -1,0 +1,382 @@
+//! Command dispatch: a static table maps each command name to its handler,
+//! arity and flags. Handlers receive the full argument list (name first)
+//! and return a reply.
+//!
+//! Adding a command is one handler function plus one row in [`COMMANDS`].
+
+use std::collections::HashMap;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use ferrite_proto::Frame;
+
+use crate::server::{Server, Session};
+
+mod admin;
+mod keys;
+mod strings;
+
+/// What a handler gets to work with.
+pub struct Ctx<'a> {
+    pub srv: &'a Server,
+    pub sess: &'a mut Session,
+}
+
+type Handler = fn(&mut Ctx<'_>, &[Vec<u8>]) -> Frame;
+
+/// Command flags.
+const WRITE: u8 = 1; // changes data
+const DENYOOM: u8 = 2; // may grow memory: refused when over maxmemory
+const NOAUTH: u8 = 4; // allowed before AUTH
+
+pub struct Spec {
+    pub name: &'static str,
+    /// Redis convention: `n` means exactly n arguments (name included),
+    /// `-n` means at least n.
+    pub arity: i32,
+    flags: u8,
+    handler: Handler,
+}
+
+macro_rules! cmd {
+    ($name:literal, $arity:expr, $flags:expr, $handler:path) => {
+        Spec {
+            name: $name,
+            arity: $arity,
+            flags: $flags,
+            handler: $handler,
+        }
+    };
+}
+
+pub static COMMANDS: &[Spec] = &[
+    // Strings and counters
+    cmd!("get", 2, 0, strings::get),
+    cmd!("set", -3, WRITE | DENYOOM, strings::set),
+    cmd!("setnx", 3, WRITE | DENYOOM, strings::setnx),
+    cmd!("setex", 4, WRITE | DENYOOM, strings::setex),
+    cmd!("psetex", 4, WRITE | DENYOOM, strings::psetex),
+    cmd!("getset", 3, WRITE | DENYOOM, strings::getset),
+    cmd!("getdel", 2, WRITE, strings::getdel),
+    cmd!("getex", -2, WRITE, strings::getex),
+    cmd!("mget", -2, 0, strings::mget),
+    cmd!("mset", -3, WRITE | DENYOOM, strings::mset),
+    cmd!("msetnx", -3, WRITE | DENYOOM, strings::msetnx),
+    cmd!("append", 3, WRITE | DENYOOM, strings::append),
+    cmd!("strlen", 2, 0, strings::strlen),
+    cmd!("getrange", 4, 0, strings::getrange),
+    cmd!("substr", 4, 0, strings::getrange),
+    cmd!("setrange", 4, WRITE | DENYOOM, strings::setrange),
+    cmd!("incr", 2, WRITE | DENYOOM, strings::incr),
+    cmd!("decr", 2, WRITE | DENYOOM, strings::decr),
+    cmd!("incrby", 3, WRITE | DENYOOM, strings::incrby),
+    cmd!("decrby", 3, WRITE | DENYOOM, strings::decrby),
+    cmd!("incrbyfloat", 3, WRITE | DENYOOM, strings::incrbyfloat),
+    // Keys and TTLs
+    cmd!("del", -2, WRITE, keys::del),
+    cmd!("unlink", -2, WRITE, keys::del),
+    cmd!("exists", -2, 0, keys::exists),
+    cmd!("touch", -2, 0, keys::exists),
+    cmd!("type", 2, 0, keys::type_),
+    cmd!("rename", 3, WRITE, keys::rename),
+    cmd!("renamenx", 3, WRITE, keys::renamenx),
+    cmd!("expire", -3, WRITE, keys::expire),
+    cmd!("pexpire", -3, WRITE, keys::pexpire),
+    cmd!("expireat", -3, WRITE, keys::expireat),
+    cmd!("pexpireat", -3, WRITE, keys::pexpireat),
+    cmd!("persist", 2, WRITE, keys::persist),
+    cmd!("ttl", 2, 0, keys::ttl),
+    cmd!("pttl", 2, 0, keys::pttl),
+    cmd!("expiretime", 2, 0, keys::expiretime),
+    cmd!("pexpiretime", 2, 0, keys::pexpiretime),
+    cmd!("keys", 2, 0, keys::keys),
+    cmd!("scan", -2, 0, keys::scan),
+    cmd!("randomkey", 1, 0, keys::randomkey),
+    cmd!("dbsize", 1, 0, keys::dbsize),
+    cmd!("flushdb", -1, WRITE, keys::flush),
+    cmd!("flushall", -1, WRITE, keys::flush),
+    // Connection and server
+    cmd!("ping", -1, 0, admin::ping),
+    cmd!("echo", 2, 0, admin::echo),
+    cmd!("select", 2, 0, admin::select),
+    cmd!("auth", -2, NOAUTH, admin::auth),
+    cmd!("hello", -1, NOAUTH, admin::hello),
+    cmd!("info", -1, 0, admin::info),
+    cmd!("config", -2, 0, admin::config),
+    cmd!("client", -2, 0, admin::client),
+    cmd!("command", -1, 0, admin::command),
+    cmd!("time", 1, 0, admin::time),
+];
+
+fn table() -> &'static HashMap<&'static [u8], &'static Spec> {
+    static TABLE: OnceLock<HashMap<&'static [u8], &'static Spec>> = OnceLock::new();
+    TABLE.get_or_init(|| COMMANDS.iter().map(|s| (s.name.as_bytes(), s)).collect())
+}
+
+/// Find a command by name, case-insensitively, without allocating.
+fn lookup(name: &[u8]) -> Option<&'static Spec> {
+    let mut buf = [0u8; 16];
+    let lower = buf.get_mut(..name.len())?;
+    for (d, s) in lower.iter_mut().zip(name) {
+        *d = s.to_ascii_lowercase();
+    }
+    table().get(&*lower).copied()
+}
+
+/// Run one command and produce its reply.
+pub fn execute(cx: &mut Ctx<'_>, args: &[Vec<u8>]) -> Frame {
+    let Some(name) = args.first() else {
+        return Frame::err("ERR empty command");
+    };
+    let Some(spec) = lookup(name) else {
+        return unknown_command(args);
+    };
+    if !cx.sess.authenticated && spec.flags & NOAUTH == 0 {
+        return Frame::err("NOAUTH Authentication required.");
+    }
+    let n = i32::try_from(args.len()).unwrap_or(i32::MAX);
+    if (spec.arity > 0 && n != spec.arity) || (spec.arity < 0 && n < -spec.arity) {
+        return wrong_args(spec.name);
+    }
+    if spec.flags & DENYOOM != 0 && !make_room(cx) {
+        return Frame::err("OOM command not allowed when used memory > 'maxmemory'.");
+    }
+    (spec.handler)(cx, args)
+}
+
+/// If over `maxmemory`, evict according to the policy. False if still over.
+fn make_room(cx: &mut Ctx<'_>) -> bool {
+    let limit = cx.srv.settings.maxmemory();
+    if limit == 0 || cx.srv.db.used_memory() <= limit {
+        return true;
+    }
+    let seed = cx.sess.next_random();
+    cx.srv.db.evict_to(limit, cx.srv.settings.policy(), seed)
+}
+
+fn unknown_command(args: &[Vec<u8>]) -> Frame {
+    let name = args.first().map(|n| shorten(n)).unwrap_or_default();
+    let mut msg = format!("ERR unknown command '{name}', with args beginning with: ");
+    for a in args.iter().skip(1).take(10) {
+        msg.push_str(&format!("'{}' ", shorten(a)));
+    }
+    Frame::err(msg)
+}
+
+/// Client text echoed in an error: at most 128 bytes, lossy UTF-8.
+/// (CR and LF are replaced by the encoder.)
+pub fn shorten(b: &[u8]) -> String {
+    String::from_utf8_lossy(b.get(..b.len().min(128)).unwrap_or(b)).into_owned()
+}
+
+pub fn wrong_args(name: &str) -> Frame {
+    Frame::err(format!(
+        "ERR wrong number of arguments for '{name}' command"
+    ))
+}
+
+pub fn syntax_error() -> Frame {
+    Frame::err("ERR syntax error")
+}
+
+pub fn not_integer() -> Frame {
+    Frame::err("ERR value is not an integer or out of range")
+}
+
+/// Parse an integer exactly like Redis (`string2ll`): optional `-`, digits,
+/// no `+`, no spaces, no leading zeros, must fit in i64.
+pub fn parse_i64(b: &[u8]) -> Option<i64> {
+    let digits = b.strip_prefix(b"-").unwrap_or(b);
+    let ok = match digits {
+        [] => false,
+        [b'0'] => b.len() == 1, // "0" yes, "-0" no
+        [first, rest @ ..] => (b'1'..=b'9').contains(first) && rest.iter().all(u8::is_ascii_digit),
+    };
+    if !ok {
+        return None;
+    }
+    std::str::from_utf8(b).ok()?.parse().ok()
+}
+
+/// Parse a float the way INCRBYFLOAT accepts it: finite, no spaces.
+pub fn parse_f64(b: &[u8]) -> Option<f64> {
+    let s = std::str::from_utf8(b).ok()?;
+    if s.is_empty() || s.trim() != s {
+        return None;
+    }
+    s.parse::<f64>().ok().filter(|f| f.is_finite())
+}
+
+/// Case-insensitive ASCII comparison against an option name.
+pub fn is(arg: &[u8], name: &str) -> bool {
+    arg.eq_ignore_ascii_case(name.as_bytes())
+}
+
+/// When a key should expire, worked out from a command argument.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Deadline {
+    At(Instant),
+    /// The time is already past: the key should be deleted now.
+    Past,
+}
+
+/// How an expiry argument is expressed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TimeUnit {
+    RelSeconds,
+    RelMillis,
+    UnixSeconds,
+    UnixMillis,
+}
+
+/// Turn `n` in `unit` into a deadline. `None` means the value is out of
+/// range (overflow), which callers report as "invalid expire time".
+pub fn deadline(now: Instant, unit: TimeUnit, n: i64) -> Option<Deadline> {
+    let ms = match unit {
+        TimeUnit::RelSeconds | TimeUnit::UnixSeconds => n.checked_mul(1000)?,
+        TimeUnit::RelMillis | TimeUnit::UnixMillis => n,
+    };
+    let rel_ms = match unit {
+        TimeUnit::RelSeconds | TimeUnit::RelMillis => ms,
+        TimeUnit::UnixSeconds | TimeUnit::UnixMillis => ms.checked_sub(unix_ms())?,
+    };
+    if rel_ms <= 0 {
+        return Some(Deadline::Past);
+    }
+    let rel = Duration::from_millis(u64::try_from(rel_ms).ok()?);
+    now.checked_add(rel).map(Deadline::At)
+}
+
+pub fn unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+/// Milliseconds from `now` until `t` (0 if already past).
+pub fn ms_until(now: Instant, t: Instant) -> i64 {
+    i64::try_from(t.saturating_duration_since(now).as_millis()).unwrap_or(i64::MAX)
+}
+
+pub fn invalid_expire(cmd: &str) -> Frame {
+    Frame::err(format!("ERR invalid expire time in '{cmd}' command"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Settings, StartupConfig};
+    use ferrite_store::Db;
+    use std::net::SocketAddr;
+
+    pub(crate) fn server() -> Server {
+        let cfg = StartupConfig::default();
+        Server::new(Db::new(), Settings::new(&cfg.settings).unwrap(), cfg.port)
+    }
+
+    pub(crate) fn run(srv: &Server, sess: &mut Session, line: &str) -> Frame {
+        let args: Vec<Vec<u8>> = line.split(' ').map(|s| s.as_bytes().to_vec()).collect();
+        execute(&mut Ctx { srv, sess }, &args)
+    }
+
+    fn session(srv: &Server) -> Session {
+        srv.new_session(SocketAddr::from(([127, 0, 0, 1], 1)))
+    }
+
+    fn bulk(s: &str) -> Frame {
+        Frame::Bulk(s.as_bytes().to_vec())
+    }
+
+    #[test]
+    fn strict_integers() {
+        assert_eq!(parse_i64(b"42"), Some(42));
+        assert_eq!(parse_i64(b"-42"), Some(-42));
+        assert_eq!(parse_i64(b"0"), Some(0));
+        for bad in [
+            &b"+1"[..],
+            b"-0",
+            b"01",
+            b" 1",
+            b"1 ",
+            b"",
+            b"-",
+            b"1e3",
+            b"9223372036854775808",
+        ] {
+            assert_eq!(parse_i64(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn lookup_is_case_insensitive_and_bounded() {
+        assert!(lookup(b"GeT").is_some());
+        assert!(lookup(b"nope").is_none());
+        assert!(lookup(&[b'a'; 100]).is_none());
+    }
+
+    #[test]
+    fn huge_expire_is_an_error_not_a_panic() {
+        let srv = server();
+        let mut s = session(&srv);
+        assert_eq!(run(&srv, &mut s, "SET k v"), Frame::ok());
+        assert_eq!(
+            run(&srv, &mut s, "EXPIRE k 9223372036854775807"),
+            invalid_expire("expire")
+        );
+        assert_eq!(
+            run(&srv, &mut s, "SET k v EX 9223372036854775807"),
+            invalid_expire("set")
+        );
+        assert_eq!(run(&srv, &mut s, "GET k"), bulk("v"));
+    }
+
+    #[test]
+    fn unknown_command_text_is_bounded() {
+        let srv = server();
+        let mut s = session(&srv);
+        let long = "x".repeat(10_000);
+        let Frame::Error(msg) = run(&srv, &mut s, &long) else {
+            panic!("expected error");
+        };
+        assert!(msg.len() < 300);
+    }
+
+    #[test]
+    fn auth_gate() {
+        let srv = server();
+        srv.settings
+            .store(&crate::config::InitialSettings {
+                requirepass: Some(b"pw".to_vec()),
+                ..srv.settings.snapshot()
+            })
+            .unwrap();
+        let mut s = session(&srv);
+        assert_eq!(
+            run(&srv, &mut s, "GET k"),
+            Frame::err("NOAUTH Authentication required.")
+        );
+        assert!(
+            matches!(run(&srv, &mut s, "AUTH nope"), Frame::Error(e) if e.starts_with("WRONGPASS"))
+        );
+        assert_eq!(run(&srv, &mut s, "AUTH pw"), Frame::ok());
+        assert_eq!(run(&srv, &mut s, "GET k"), Frame::Null);
+    }
+
+    #[test]
+    fn maxmemory_noeviction_refuses_writes() {
+        let srv = server();
+        let mut s = session(&srv);
+        srv.settings
+            .store(&crate::config::InitialSettings {
+                maxmemory: 1000,
+                ..srv.settings.snapshot()
+            })
+            .unwrap();
+        let big = "v".repeat(2000);
+        assert_eq!(run(&srv, &mut s, &format!("SET a {big}")), Frame::ok());
+        assert!(matches!(run(&srv, &mut s, "SET b 1"), Frame::Error(e) if e.starts_with("OOM")));
+        // Reads and deletes still work.
+        assert_eq!(run(&srv, &mut s, "DEL a"), Frame::Integer(1));
+        assert_eq!(run(&srv, &mut s, "SET b 1"), Frame::ok());
+    }
+}
