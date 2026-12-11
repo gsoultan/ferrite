@@ -31,11 +31,25 @@ dependencies = [
 ]
 
 [[package]]
-name = "ferrite"
+name = "ferrite-io"
+version = "0.1.0"
+
+[[package]]
+name = "ferrite-proto"
+version = "0.1.0"
+
+[[package]]
+name = "ferrite-server"
 version = "0.1.0"
 dependencies = [
+ "ferrite-proto",
+ "ferrite-store",
  "tokio",
 ]
+
+[[package]]
+name = "ferrite-store"
+version = "0.1.0"
 
 [[package]]
 name = "libc"
