@@ -2,15 +2,17 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::process::{Child, Command};
-use std::time::{Duration, Instant};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::process::{Child, ChildStdout, Command, Stdio};
+use std::time::Duration;
 
 /// A running server that is killed when the test ends.
 struct Server {
     child: Child,
     addr: String,
+    /// Kept open so later server output never hits a closed pipe.
+    _stdout: BufReader<ChildStdout>,
 }
 
 impl Server {
@@ -19,24 +21,30 @@ impl Server {
     }
 
     fn start_with(extra: &[&str]) -> Server {
-        // Ask the OS for a free port, then hand it to the server.
-        let port = TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let addr = format!("127.0.0.1:{port}");
-        let child = Command::new(env!("CARGO_BIN_EXE_ferrite"))
-            .args(["--bind", &addr])
+        // Port 0 lets the OS pick a free port at bind time; the server prints
+        // the address it got. Picking a port here and passing it on would race
+        // with other tests starting servers in parallel.
+        let mut child = Command::new(env!("CARGO_BIN_EXE_ferrite"))
+            .args(["--bind", "127.0.0.1", "--port", "0"])
             .args(extra)
+            .stdout(Stdio::piped())
             .spawn()
             .expect("start ferrite");
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while TcpStream::connect(&addr).is_err() {
-            assert!(Instant::now() < deadline, "ferrite did not start on {addr}");
-            std::thread::sleep(Duration::from_millis(20));
+        let stdout = child.stdout.take().expect("piped stdout");
+        let mut stdout = BufReader::new(stdout);
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        let addr = line
+            .split_whitespace()
+            .skip_while(|w| *w != "on")
+            .nth(1)
+            .unwrap_or_else(|| panic!("unexpected start-up line: {line:?}"))
+            .to_string();
+        Server {
+            child,
+            addr,
+            _stdout: stdout,
         }
-        Server { child, addr }
     }
 
     fn connect(&self) -> TcpStream {
