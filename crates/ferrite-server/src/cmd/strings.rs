@@ -248,11 +248,10 @@ fn pairs(a: &[Vec<u8>]) -> Option<Vec<(&Vec<u8>, &Vec<u8>)>> {
         return None;
     }
     Some(
-        rest.chunks_exact(2)
-            .filter_map(|c| match c {
-                [k, v] => Some((k, v)),
-                _ => None,
-            })
+        rest.as_chunks::<2>()
+            .0
+            .iter()
+            .map(|[k, v]| (k, v))
             .collect(),
     )
 }

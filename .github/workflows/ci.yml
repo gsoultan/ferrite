@@ -30,7 +30,7 @@ jobs:
       - run: docker build -t ferrite .
       - name: Smoke test the image
         run: |
-          docker run -d --name f -p 6380:6380 ferrite --requirepass ci-pass
+          docker run -d --name ferrite-ci -p 6380:6380 ferrite --requirepass ci-pass
           sleep 2
           sudo apt-get install -y redis-tools >/dev/null
           test "$(redis-cli -p 6380 -a ci-pass --no-auth-warning PING)" = PONG
