@@ -17,6 +17,7 @@
 #   CLIENTS   client connections (default 50)
 #   KEYSPACE  random key range (default 100000)
 #   ONLY      space-separated subset of: ferrite redis valkey dragonfly
+#   DRAGONFLY_ARGS extra Dragonfly flags, e.g. --force_epoll where io_uring is missing
 #   OUT       results file (default bench/results-<engine>.md)
 #
 # Servers run one at a time so they never compete for CPU. For numbers you
@@ -77,7 +78,7 @@ start_server() {
         --save '' --appendonly no --protected-mode no --io-threads "$THREADS" ;;
     dragonfly)
       "$ENGINE" run "${run_flags[@]}" "$DRAGONFLY_IMAGE" --port "$PORT" \
-        --proactor_threads "$THREADS" --dbfilename '' ;;
+        --proactor_threads "$THREADS" --dbfilename "" ${DRAGONFLY_ARGS:-} ;;
   esac >/dev/null
   for _ in $(seq 1 100); do
     redis-cli -p "$PORT" ping 2>/dev/null | grep -q PONG && return 0
