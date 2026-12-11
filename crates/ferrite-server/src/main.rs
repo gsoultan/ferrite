@@ -1,8 +1,8 @@
 //! Ferrite: a fast in-memory key-value store that speaks the Redis protocol.
 
+#![forbid(unsafe_code)]
+
 mod cmd;
-mod db;
-mod resp;
 
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -10,8 +10,8 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-use crate::db::Db;
-use crate::resp::{Frame, ParseError, parse_command};
+use ferrite_proto::{Frame, ParseError, parse_command};
+use ferrite_store::Db;
 
 const DEFAULT_ADDR: &str = "127.0.0.1:6380";
 

@@ -28,12 +28,21 @@ redis-cli -p 6380 GET greeting
 ## How it works
 
 ```
-src/
-├── main.rs   TCP server (tokio): one task per client, pipelined reads and batched writes
-├── resp.rs   RESP2 parser and encoder (array and inline commands, binary-safe)
-├── cmd.rs    command dispatch and argument validation
-└── db.rs     the keyspace: 64 mutex-protected shards, TTLs with lazy + background expiry
+Cargo.toml                 workspace: shared lints and release profile
+crates/
+├── ferrite-server/        the `ferrite` binary
+│   ├── src/main.rs        TCP server (tokio): one task per client, pipelined reads and batched writes
+│   ├── src/cmd.rs         command dispatch and argument validation
+│   └── tests/e2e.rs       end-to-end tests against the real binary over TCP
+├── ferrite-proto/         RESP2 parser and encoder (array and inline commands, binary-safe)
+├── ferrite-store/         the keyspace: 64 mutex-protected shards, TTLs with lazy + background expiry
+└── ferrite-io/            future home of the own event loop (io_uring, epoll, kqueue); empty for now
+bench/compare.sh           quick redis-benchmark comparison against other servers
+docs/adr/                  architecture decision records
 ```
+
+Dependencies only point downward: the server uses proto and store; the store never sees sockets.
+See `docs/adr/0001-workspace-layout.md` for the rules.
 
 - **Sharded keyspace.** Keys hash into 64 shards, each with its own lock, so clients working on
   different keys rarely block each other.
@@ -44,8 +53,9 @@ src/
 ## Development
 
 ```sh
-cargo test                         # unit tests
-cargo clippy --all-targets
+cargo test --workspace             # unit + end-to-end tests
+cargo clippy --workspace --all-targets -- -D warnings
+bench/compare.sh 6380 6379         # ferrite vs a local redis-server
 redis-benchmark -p 6380 -t set,get -n 100000 -q
 ```
 

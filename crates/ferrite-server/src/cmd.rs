@@ -2,8 +2,8 @@
 
 use std::time::Duration;
 
-use crate::db::{Db, SetCondition};
-use crate::resp::Frame;
+use ferrite_proto::Frame;
+use ferrite_store::{Db, SetCondition};
 
 pub fn execute(db: &Db, args: Vec<Vec<u8>>) -> Frame {
     let Some(name) = args.first() else {
@@ -72,7 +72,11 @@ pub fn execute(db: &Db, args: Vec<Vec<u8>>) -> Frame {
         "INCRBY" | "DECRBY" => match argv {
             [key, delta] => match parse_i64(delta) {
                 Some(d) => {
-                    let d = if name == "DECRBY" { d.checked_neg() } else { Some(d) };
+                    let d = if name == "DECRBY" {
+                        d.checked_neg()
+                    } else {
+                        Some(d)
+                    };
                     match d {
                         Some(d) => reply_int(db.incr_by(key, d)),
                         None => Frame::err("ERR decrement would overflow"),
@@ -188,7 +192,10 @@ mod tests {
         assert_eq!(run(&db, "SET k v NX EX 100"), Frame::ok());
         assert_eq!(run(&db, "SET k v2 NX"), Frame::Null);
         assert_eq!(run(&db, "TTL k"), Frame::Integer(100));
-        assert_eq!(run(&db, "SET k v EX 0"), Frame::err("ERR invalid expire time in 'set' command"));
+        assert_eq!(
+            run(&db, "SET k v EX 0"),
+            Frame::err("ERR invalid expire time in 'set' command")
+        );
         assert_eq!(run(&db, "SET k v NX XX"), Frame::err("ERR syntax error"));
         assert_eq!(run(&db, "SET k v EX"), not_integer());
         assert_eq!(run(&db, "TTL missing"), Frame::Integer(-2));

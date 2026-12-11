@@ -49,7 +49,9 @@ impl Default for Db {
 impl Db {
     pub fn new() -> Self {
         let shards = (0..SHARDS).map(|_| Mutex::new(HashMap::new())).collect();
-        Db { shards: Arc::new(shards) }
+        Db {
+            shards: Arc::new(shards),
+        }
     }
 
     fn shard(&self, key: &[u8]) -> MutexGuard<'_, HashMap<Vec<u8>, Entry>> {
@@ -136,7 +138,10 @@ impl Db {
                 map.remove(key);
                 -2
             }
-            Some(Entry { expires_at: Some(t), .. }) => t.duration_since(now).as_millis() as i64,
+            Some(Entry {
+                expires_at: Some(t),
+                ..
+            }) => t.duration_since(now).as_millis() as i64,
             Some(_) => -1,
             None => -2,
         }
@@ -146,11 +151,15 @@ impl Db {
     pub fn incr_by(&self, key: &[u8], delta: i64) -> Result<i64, &'static str> {
         let mut map = self.shard(key);
         let now = Instant::now();
-        let entry = map
-            .entry(key.to_vec())
-            .or_insert_with(|| Entry { value: b"0".to_vec(), expires_at: None });
+        let entry = map.entry(key.to_vec()).or_insert_with(|| Entry {
+            value: b"0".to_vec(),
+            expires_at: None,
+        });
         if entry.is_expired(now) {
-            *entry = Entry { value: b"0".to_vec(), expires_at: None };
+            *entry = Entry {
+                value: b"0".to_vec(),
+                expires_at: None,
+            };
         }
         let current: i64 = std::str::from_utf8(&entry.value)
             .ok()
@@ -173,6 +182,11 @@ impl Db {
                 map.values().filter(|e| !e.is_expired(now)).count()
             })
             .sum()
+    }
+
+    /// True when there are no live keys.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
     pub fn flush(&self) {
@@ -213,8 +227,18 @@ mod tests {
     fn nx_and_xx() {
         let db = Db::new();
         assert!(!db.set(b"k".to_vec(), b"1".to_vec(), None, SetCondition::IfExists));
-        assert!(db.set(b"k".to_vec(), b"1".to_vec(), None, SetCondition::IfNotExists));
-        assert!(!db.set(b"k".to_vec(), b"2".to_vec(), None, SetCondition::IfNotExists));
+        assert!(db.set(
+            b"k".to_vec(),
+            b"1".to_vec(),
+            None,
+            SetCondition::IfNotExists
+        ));
+        assert!(!db.set(
+            b"k".to_vec(),
+            b"2".to_vec(),
+            None,
+            SetCondition::IfNotExists
+        ));
         assert!(db.set(b"k".to_vec(), b"3".to_vec(), None, SetCondition::IfExists));
         assert_eq!(db.get(b"k"), Some(b"3".to_vec()));
     }
@@ -222,7 +246,12 @@ mod tests {
     #[test]
     fn keys_expire() {
         let db = Db::new();
-        db.set(b"k".to_vec(), b"v".to_vec(), Some(Duration::from_millis(20)), SetCondition::Always);
+        db.set(
+            b"k".to_vec(),
+            b"v".to_vec(),
+            Some(Duration::from_millis(20)),
+            SetCondition::Always,
+        );
         assert!(db.pttl(b"k") > 0);
         std::thread::sleep(Duration::from_millis(30));
         assert_eq!(db.get(b"k"), None);
@@ -233,7 +262,12 @@ mod tests {
     fn purge_removes_expired_keys() {
         let db = Db::new();
         for i in 0..100u32 {
-            db.set(i.to_string().into_bytes(), vec![], Some(Duration::ZERO), SetCondition::Always);
+            db.set(
+                i.to_string().into_bytes(),
+                vec![],
+                Some(Duration::ZERO),
+                SetCondition::Always,
+            );
         }
         db.set(b"keep".to_vec(), vec![], None, SetCondition::Always);
         assert_eq!(db.purge_expired(), 100);
@@ -248,7 +282,12 @@ mod tests {
         assert_eq!(db.incr_by(b"n", -12), Ok(-1));
         db.set(b"s".to_vec(), b"abc".to_vec(), None, SetCondition::Always);
         assert!(db.incr_by(b"s", 1).is_err());
-        db.set(b"m".to_vec(), i64::MAX.to_string().into_bytes(), None, SetCondition::Always);
+        db.set(
+            b"m".to_vec(),
+            i64::MAX.to_string().into_bytes(),
+            None,
+            SetCondition::Always,
+        );
         assert!(db.incr_by(b"m", 1).is_err());
     }
 }
