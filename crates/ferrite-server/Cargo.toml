@@ -1,0 +1,18 @@
+[package]
+name = "ferrite-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "ferrite"
+path = "src/main.rs"
+
+[dependencies]
+ferrite-proto.workspace = true
+ferrite-store.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

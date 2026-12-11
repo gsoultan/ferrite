@@ -4,6 +4,8 @@
 //! `*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n`. Inline commands
 //! (`PING\r\n`, as typed over telnet) are also accepted.
 
+#![forbid(unsafe_code)]
+
 /// A value that can be sent back to a client.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Frame {
@@ -115,7 +117,9 @@ pub fn parse_command(buf: &[u8]) -> Result<(Vec<Vec<u8>>, usize), ParseError> {
             return Err(ParseError::Incomplete);
         }
         if &buf[end..end + 2] != b"\r\n" {
-            return Err(ParseError::Invalid("bulk string not terminated by CRLF".into()));
+            return Err(ParseError::Invalid(
+                "bulk string not terminated by CRLF".into(),
+            ));
         }
         args.push(buf[next..end].to_vec());
         pos = end + 2;
@@ -167,7 +171,10 @@ mod tests {
     fn parses_array_command() {
         let input = b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$5\r\nhello\r\n";
         let (args, used) = parse_command(input).unwrap();
-        assert_eq!(args, vec![b"SET".to_vec(), b"k".to_vec(), b"hello".to_vec()]);
+        assert_eq!(
+            args,
+            vec![b"SET".to_vec(), b"k".to_vec(), b"hello".to_vec()]
+        );
         assert_eq!(used, input.len());
     }
 
@@ -175,7 +182,11 @@ mod tests {
     fn reports_incomplete_at_every_split_point() {
         let input = b"*2\r\n$4\r\nECHO\r\n$2\r\nhi\r\n";
         for cut in 0..input.len() {
-            assert_eq!(parse_command(&input[..cut]), Err(ParseError::Incomplete), "cut={cut}");
+            assert_eq!(
+                parse_command(&input[..cut]),
+                Err(ParseError::Incomplete),
+                "cut={cut}"
+            );
         }
         assert!(parse_command(input).is_ok());
     }
@@ -205,9 +216,18 @@ mod tests {
 
     #[test]
     fn rejects_garbage() {
-        assert!(matches!(parse_command(b"*1\r\n+oops\r\n"), Err(ParseError::Invalid(_))));
-        assert!(matches!(parse_command(b"*x\r\n"), Err(ParseError::Invalid(_))));
-        assert!(matches!(parse_command(b"*1\r\n$-5\r\n"), Err(ParseError::Invalid(_))));
+        assert!(matches!(
+            parse_command(b"*1\r\n+oops\r\n"),
+            Err(ParseError::Invalid(_))
+        ));
+        assert!(matches!(
+            parse_command(b"*x\r\n"),
+            Err(ParseError::Invalid(_))
+        ));
+        assert!(matches!(
+            parse_command(b"*1\r\n$-5\r\n"),
+            Err(ParseError::Invalid(_))
+        ));
     }
 
     #[test]
