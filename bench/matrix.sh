@@ -117,6 +117,47 @@ start_server() {
   return 1
 }
 
+# Prints "<cpu microseconds> <resident bytes>" for the running server: CPU
+# used since it started, and memory now. Docker: read the server process
+# in /proc on the Linux host. Apple container: `container stats`.
+FIND_STATS='
+import json, sys
+def walk(v, path=""):
+    if isinstance(v, dict):
+        for k, x in v.items(): yield from walk(x, path + "." + k.lower())
+    elif isinstance(v, list):
+        for x in v: yield from walk(x, path)
+    elif isinstance(v, (int, float)):
+        yield path, v
+vals = list(walk(json.load(sys.stdin)))
+def pick(*words):
+    for p, v in vals:
+        if all(w in p for w in words): return int(v)
+    return 0
+cpu = pick("cpu", "usec") or pick("cpu", "usage") // 1000
+mem = pick("memory", "usage") or pick("mem", "usage")
+print(cpu, mem)
+'
+usage() {
+  if [ "$ENGINE" = container ]; then
+    container stats --no-stream --format json ferrite-bench-server 2>/dev/null | python3 -c "$FIND_STATS" 2>/dev/null || echo "0 0"
+    return
+  fi
+  local pid
+  pid=$("$ENGINE" inspect -f '{{.State.Pid}}' ferrite-bench-server 2>/dev/null) || { echo "0 0"; return; }
+  if [ -r "/proc/$pid/stat" ]; then
+    local ticks hz rss
+    ticks=$(awk '{print $14+$15+$16+$17}' "/proc/$pid/stat")
+    hz=$(getconf CLK_TCK)
+    rss=$(awk '/^VmRSS/ {print $2 * 1024}' "/proc/$pid/status")
+    echo "$((ticks * 1000000 / hz)) ${rss:-0}"
+  else
+    echo "0 0"
+  fi
+}
+
+mib() { awk -v b="$1" 'BEGIN { printf "%.1f MiB", b / 1048576 }'; }
+
 # One redis-benchmark run; prints requests per second.
 rps() {
   local n=$REQUESTS
@@ -125,7 +166,7 @@ rps() {
     | tr '\r' '\n' | grep -o '[0-9.]* requests per second' | tail -1 | awk '{print int($1)}'
 }
 
-declare -a rows
+declare -a rows res_rows
 tests=("SET:-t set" "GET:-t get" "INCR:-t incr" "MSET:-t mset" "SET 1KB:-t set -d 1024" "GET 1KB:-t get -d 1024")
 header="| server |"
 sep="|---|"
@@ -144,17 +185,30 @@ for name in $ONLY; do
     done
   fi
   row="| $name ${version:-} |"
+  sleep 1
+  read -r cpu0 idle_rss < <(usage)
+  total=0
   for p in 1 16; do
     for t in "${tests[@]}"; do
       redis-cli -h "$HOST" -p "$PORT" flushall >/dev/null
       # GET tests read keys the matching SET wrote.
-      case ${t%%:*} in GET*) rps ${t#*:} -P 16 -t set >/dev/null ;; esac
+      case ${t%%:*} in GET*)
+        rps ${t#*:} -P 16 -t set >/dev/null
+        total=$((total + REQUESTS * 10)) ;;
+      esac
       # shellcheck disable=SC2086
       row+=" $(rps ${t#*:} -P $p) |"
+      total=$((total + (p == 16 ? REQUESTS * 10 : REQUESTS)))
     done
   done
+  # The last test leaves KEYSPACE keys with 1 KB values in memory.
+  read -r cpu1 loaded_rss < <(usage)
+  cpu_used=$((cpu1 - cpu0))
+  res="| $name ${version:-} | $(mib "$idle_rss") | $(mib "$loaded_rss") | $(awk -v u="$cpu_used" 'BEGIN { printf "%.1f s", u / 1e6 }') | $(awk -v u="$cpu_used" -v n="$total" 'BEGIN { printf "%.2f", n ? u / n : 0 }') |"
   rows+=("$row")
+  res_rows+=("$res")
   echo "$row"
+  echo "$res"
 done
 
 {
@@ -168,4 +222,10 @@ done
   echo "$header"
   echo "$sep"
   printf '%s\n' "${rows[@]}"
+  echo
+  echo "Resources (lower is better). Memory is resident memory at start, and after the last test with $KEYSPACE keys of 1 KB. CPU is the server's total over every test above, and per request."
+  echo
+  echo "| server | memory at start | memory with $KEYSPACE x 1 KB | CPU time | CPU µs per request |"
+  echo "|---|---:|---:|---:|---:|"
+  printf '%s\n' "${res_rows[@]}"
 } | tee "$OUT"
