@@ -16,6 +16,8 @@
 #   REQUESTS  requests per test without pipelining (default 500000);
 #             pipelined tests use 10x, so each run lasts long enough to time
 #   CLIENTS   client connections (default 50)
+#   CLIENT_THREADS redis-benchmark threads (default 2); raise it with THREADS,
+#             or the client, not the server, sets the ceiling
 #   KEYSPACE  random key range (default 100000)
 #   ONLY      space-separated subset of: ferrite redis valkey dragonfly
 #   DRAGONFLY_ARGS extra Dragonfly flags, e.g. --force_epoll where io_uring is missing
@@ -31,6 +33,7 @@ CPUS=${CPUS:-$THREADS}
 MEMORY=${MEMORY:-4G}
 REQUESTS=${REQUESTS:-500000}
 CLIENTS=${CLIENTS:-50}
+CLIENT_THREADS=${CLIENT_THREADS:-2}
 KEYSPACE=${KEYSPACE:-100000}
 ONLY=${ONLY:-ferrite redis valkey dragonfly}
 OUT=${OUT:-bench/results-$ENGINE.md}
@@ -118,7 +121,7 @@ start_server() {
 rps() {
   local n=$REQUESTS
   case " $* " in *" -P 16 "*) n=$((REQUESTS * 10)) ;; esac
-  redis-benchmark -h "$HOST" -p "$PORT" -n "$n" -c "$CLIENTS" -r "$KEYSPACE" --threads 2 -q "$@" \
+  redis-benchmark -h "$HOST" -p "$PORT" -n "$n" -c "$CLIENTS" -r "$KEYSPACE" --threads "$CLIENT_THREADS" -q "$@" \
     | tr '\r' '\n' | grep -o '[0-9.]* requests per second' | tail -1 | awk '{print int($1)}'
 }
 
@@ -157,7 +160,7 @@ done
 {
   echo "# Benchmark: $(date -u +%Y-%m-%dT%H:%MZ), engine $ENGINE"
   echo
-  echo "Threads $THREADS, CPUs $CPUS, $CLIENTS clients, $REQUESTS requests, keyspace $KEYSPACE."
+  echo "Threads $THREADS, CPUs $CPUS, $CLIENTS clients on $CLIENT_THREADS client threads, $REQUESTS requests, keyspace $KEYSPACE."
   echo "Host: $(uname -sm), $( (sysctl -n machdep.cpu.brand_string 2>/dev/null || grep -m1 'model name' /proc/cpuinfo | cut -d: -f2) | xargs)"
   echo
   echo "Requests per second (higher is better). P1 = no pipelining, P16 = 16 commands per round trip."
