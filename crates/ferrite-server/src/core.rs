@@ -96,6 +96,8 @@ impl Core {
                 std::thread::sleep(std::time::Duration::from_millis(10));
                 continue;
             }
+            // One clock read per wake-up serves every command in the batch.
+            ferrite_store::clock::tick();
             ready.clear();
             ready.extend(events.iter());
             for ev in &ready {

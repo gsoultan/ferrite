@@ -1,7 +1,5 @@
 //! String and counter commands.
 
-use std::io::Write;
-
 use ferrite_proto::{Frame, MAX_BULK_LEN, reply};
 use ferrite_store::ShardGuard;
 
@@ -416,16 +414,15 @@ fn incr_by(cx: &mut Ctx<'_>, key: &[u8], delta: i64, out: &mut Vec<u8>) {
     let Some(next) = current.checked_add(delta) else {
         return reply::error(out, "ERR increment or decrement would overflow");
     };
-    let updated = g.update(key, |v| {
-        v.clear();
-        // Writing into a Vec cannot fail.
-        let _ = write!(v, "{next}");
-    });
-    if updated.is_none() {
-        let mut v = Vec::with_capacity(20);
-        let _ = write!(v, "{next}");
-        g.insert(key.to_vec(), v, None);
+    // Format the number once, at the end of the reply buffer, and store
+    // that text: no scratch allocation.
+    let start = out.len();
+    reply::push_i64(out, next);
+    let digits = out.get(start..).unwrap_or_default();
+    if !g.set_value(key, digits) {
+        g.put(key, digits, None);
     }
+    out.truncate(start);
     reply::int(out, next);
 }
 

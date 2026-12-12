@@ -12,6 +12,7 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ferrite_proto::{Frame, reply};
+use ferrite_store::KeyHashBuilder;
 
 use crate::server::{Server, Session};
 
@@ -126,9 +127,17 @@ pub static COMMANDS: &[Spec] = &[
     cmd!("time", 1, 0, admin::time),
 ];
 
-fn table() -> &'static HashMap<&'static [u8], &'static Spec> {
-    static TABLE: OnceLock<HashMap<&'static [u8], &'static Spec>> = OnceLock::new();
-    TABLE.get_or_init(|| COMMANDS.iter().map(|s| (s.name.as_bytes(), s)).collect())
+type Table = HashMap<&'static [u8], &'static Spec, KeyHashBuilder>;
+
+/// Commands by lower-case name. Names are fixed at compile time, so the
+/// fast key hash with fixed seeds is safe here.
+fn table() -> &'static Table {
+    static TABLE: OnceLock<Table> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut t = Table::with_hasher(KeyHashBuilder::with_seeds(0x5eed, 0xf00d));
+        t.extend(COMMANDS.iter().map(|s| (s.name.as_bytes(), s)));
+        t
+    })
 }
 
 /// Find a command by name, case-insensitively, without allocating.
@@ -350,6 +359,74 @@ mod tests {
             round(&mut out);
         }
         crate::alloc_count::allocations() - before
+    }
+
+    /// Not a test of behaviour: prints nanoseconds per command for the
+    /// in-process path (parse + execute + encode), with no sockets. Run with
+    /// `cargo test --release -p ferrite-server hot_path_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "micro-benchmark"]
+    fn hot_path_cost() {
+        let srv = server();
+        let mut sess = srv.new_session(SocketAddr::from(([127, 0, 0, 1], 1)));
+        let keys: usize = std::env::var("KEYS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(100_000);
+        for (name, make) in [
+            (
+                "SET",
+                (|k| format!("*3\r\n$3\r\nSET\r\n$16\r\nkey:{k:012}\r\n$3\r\nxxx\r\n"))
+                    as fn(usize) -> String,
+            ),
+            ("GET", |k| {
+                format!("*2\r\n$3\r\nGET\r\n$16\r\nkey:{k:012}\r\n")
+            }),
+            ("INCR", |k| {
+                format!("*2\r\n$4\r\nINCR\r\n$16\r\nctr:{k:012}\r\n")
+            }),
+        ] {
+            let mut wire = Vec::new();
+            for k in 0..keys {
+                wire.extend_from_slice(make(k.wrapping_mul(7919) % keys).as_bytes());
+            }
+            let mut parser = ferrite_proto::Parser::new();
+            let mut out = Vec::with_capacity(1 << 20);
+            let mut best = f64::MAX;
+            for _ in 0..20 {
+                let start = std::time::Instant::now();
+                let mut pos = 0;
+                while pos < wire.len() {
+                    let pending = &wire[pos..];
+                    let used = parser.parse_next(pending).unwrap();
+                    with_args(pending, parser.ranges(), |a| {
+                        execute(
+                            &mut Ctx {
+                                srv: &srv,
+                                sess: &mut sess,
+                            },
+                            a,
+                            &mut out,
+                        )
+                    });
+                    pos += used;
+                    if out.len() > 60_000 {
+                        out.clear();
+                    }
+                }
+                best = best.min(start.elapsed().as_nanos() as f64 / keys as f64);
+            }
+            let mut parse_only = f64::MAX;
+            for _ in 0..20 {
+                let start = std::time::Instant::now();
+                let mut pos = 0;
+                while pos < wire.len() {
+                    pos += parser.parse_next(&wire[pos..]).unwrap();
+                }
+                parse_only = parse_only.min(start.elapsed().as_nanos() as f64 / keys as f64);
+            }
+            println!("{name}: {best:.0} ns per command, of which parsing {parse_only:.0}");
+        }
     }
 
     #[test]
