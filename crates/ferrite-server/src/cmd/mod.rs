@@ -441,11 +441,17 @@ mod tests {
                         let used = parser.parse_next(pending).unwrap();
                         starts.push((pos, ranges.len()));
                         ranges.extend_from_slice(parser.ranges());
-                        if let Some(&(a, b)) = parser.ranges().get(1) {
-                            srv.db.prefetch(&pending[a..b]);
-                        }
                         pos += used;
                     }
+                    let keys: Vec<&[u8]> = starts
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, &(at, first))| {
+                            let end = starts.get(i + 1).map_or(ranges.len(), |n| n.1);
+                            ranges[first..end].get(1).map(|&(a, b)| &wire[at..][a..b])
+                        })
+                        .collect();
+                    srv.db.prefetch_batch(&keys);
                     for (i, &(at, first)) in starts.iter().enumerate() {
                         let end = starts.get(i + 1).map_or(ranges.len(), |n| n.1);
                         with_args(&wire[at..], &ranges[first..end], |a| {

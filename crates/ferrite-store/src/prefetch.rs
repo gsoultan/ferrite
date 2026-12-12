@@ -12,15 +12,6 @@ pub fn read<T>(target: &T) {
     line(std::ptr::from_ref(target).cast::<u8>());
 }
 
-/// As [`read`], for the cache line `offset` bytes into `target`. Does
-/// nothing if that is past its end.
-#[inline(always)]
-pub fn read_at<T>(target: &T, offset: usize) {
-    if offset < std::mem::size_of::<T>() {
-        line(std::ptr::from_ref(target).cast::<u8>().wrapping_add(offset));
-    }
-}
-
 #[inline(always)]
 fn line(p: *const u8) {
     #[cfg(target_arch = "x86_64")]

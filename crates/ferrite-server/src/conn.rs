@@ -341,12 +341,18 @@ impl Conn {
                 )
             };
             if starts.len() > 1 {
+                let mut keys: [&[u8]; BATCH] = [&[]; BATCH];
+                let mut n = 0;
                 for i in 0..starts.len() {
                     let (bytes, args) = args_of(i);
-                    if let Some(key) = args.get(1).and_then(|&(s, e)| bytes.get(s..e)) {
-                        srv.db.prefetch(key);
+                    if let Some(key) = args.get(1).and_then(|&(s, e)| bytes.get(s..e))
+                        && let Some(slot) = keys.get_mut(n)
+                    {
+                        *slot = key;
+                        n += 1;
                     }
                 }
+                srv.db.prefetch_batch(keys.get(..n).unwrap_or_default());
             }
             for i in 0..starts.len() {
                 if i > 0 && self.pending_output() >= MAX_PENDING_OUTPUT {

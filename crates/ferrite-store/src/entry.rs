@@ -1,0 +1,257 @@
+//! How a key, its value and its deadline are packed into one byte string.
+//!
+//! ```text
+//! flags (1 byte) | key length (varint) | value length (varint)
+//! | deadline (8 bytes, only if flags has TTL) | key | value
+//! ```
+//!
+//! A 16-byte key with a 3-byte value takes 22 bytes. Lengths are LEB128
+//! varints, so short ones take one byte. The deadline is in clock ticks
+//! (see [`crate::clock`]); 0 means none.
+
+use std::time::Instant;
+
+use crate::clock;
+
+const TTL: u8 = 1;
+
+/// Bytes a varint takes for `n`.
+pub(crate) fn varint_len(n: usize) -> usize {
+    let bits = usize::BITS - (n | 1).leading_zeros();
+    bits.div_ceil(7) as usize
+}
+
+fn put_varint(buf: &mut [u8], mut n: usize) -> usize {
+    let mut i = 0;
+    loop {
+        // Low seven bits; the truncation is the point.
+        #[allow(clippy::cast_possible_truncation)]
+        let low = (n & 0x7f) as u8;
+        n >>= 7;
+        let byte = if n == 0 { low } else { low | 0x80 };
+        if let Some(b) = buf.get_mut(i) {
+            *b = byte;
+        }
+        i += 1;
+        if n == 0 {
+            return i;
+        }
+    }
+}
+
+fn get_varint(buf: &[u8]) -> Option<(usize, usize)> {
+    let mut n: usize = 0;
+    for (i, &b) in buf.iter().enumerate().take(10) {
+        let part = usize::from(b & 0x7f).checked_shl(7 * i as u32)?;
+        n |= part;
+        if b & 0x80 == 0 {
+            return Some((n, i + 1));
+        }
+    }
+    None
+}
+
+/// Header bytes for these lengths and deadline.
+pub(crate) fn header_len(key_len: usize, value_len: usize, ttl: u64) -> usize {
+    1 + varint_len(key_len) + varint_len(value_len) + if ttl == 0 { 0 } else { 8 }
+}
+
+/// Total packed size.
+pub(crate) fn packed_len(key_len: usize, value_len: usize, ttl: u64) -> usize {
+    header_len(key_len, value_len, ttl) + key_len + value_len
+}
+
+/// Write the header at the start of `buf` and return its length. `buf`
+/// must hold at least [`header_len`] bytes; shorter buffers get a cut
+/// header, which [`Layout::read`] then rejects.
+pub(crate) fn write_header(buf: &mut [u8], key_len: usize, value_len: usize, ttl: u64) -> usize {
+    if let Some(f) = buf.first_mut() {
+        *f = if ttl == 0 { 0 } else { TTL };
+    }
+    let mut at = 1;
+    at += put_varint(buf.get_mut(at..).unwrap_or_default(), key_len);
+    at += put_varint(buf.get_mut(at..).unwrap_or_default(), value_len);
+    if ttl != 0 {
+        if let Some(dst) = buf.get_mut(at..at + 8) {
+            dst.copy_from_slice(&ttl.to_le_bytes());
+        }
+        at += 8;
+    }
+    at
+}
+
+/// Where the parts of a packed entry are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Layout {
+    pub header: usize,
+    pub key_len: usize,
+    pub value_len: usize,
+    pub ttl: u64,
+}
+
+impl Layout {
+    /// Read the header of `buf`. `None` if it is cut short or claims more
+    /// bytes than `buf` has.
+    #[inline]
+    pub fn read(buf: &[u8]) -> Option<Layout> {
+        let (flags, key_len, value_len, mut header) = match buf.get(..3)? {
+            // Both lengths under 128: one byte each, the common case.
+            &[f, k, v] if (k | v) < 0x80 => (f, usize::from(k), usize::from(v), 3),
+            _ => {
+                let flags = *buf.first()?;
+                let (key_len, a) = get_varint(buf.get(1..)?)?;
+                let (value_len, b) = get_varint(buf.get(1 + a..)?)?;
+                (flags, key_len, value_len, 1 + a + b)
+            }
+        };
+        let mut ttl = 0;
+        if flags & TTL != 0 {
+            let raw: [u8; 8] = buf.get(header..header + 8)?.try_into().ok()?;
+            ttl = u64::from_le_bytes(raw);
+            header += 8;
+        }
+        let l = Layout {
+            header,
+            key_len,
+            value_len,
+            ttl,
+        };
+        (l.end()? <= buf.len()).then_some(l)
+    }
+
+    pub fn key_start(&self) -> usize {
+        self.header
+    }
+
+    pub fn value_start(&self) -> usize {
+        self.header + self.key_len
+    }
+
+    pub fn end(&self) -> Option<usize> {
+        self.header
+            .checked_add(self.key_len)?
+            .checked_add(self.value_len)
+    }
+
+    pub fn key<'a>(&self, buf: &'a [u8]) -> &'a [u8] {
+        buf.get(self.key_start()..self.value_start())
+            .unwrap_or_default()
+    }
+
+    pub fn value<'a>(&self, buf: &'a [u8]) -> &'a [u8] {
+        buf.get(self.value_start()..self.value_start() + self.value_len)
+            .unwrap_or_default()
+    }
+}
+
+/// Pack a whole entry into `buf`, which must hold [`packed_len`] bytes.
+pub(crate) fn pack(buf: &mut [u8], key: &[u8], value: &[u8], ttl: u64) {
+    let h = write_header(buf, key.len(), value.len(), ttl);
+    if let Some(dst) = buf.get_mut(h..h + key.len()) {
+        dst.copy_from_slice(key);
+    }
+    let v = h + key.len();
+    if let Some(dst) = buf.get_mut(v..v + value.len()) {
+        dst.copy_from_slice(value);
+    }
+}
+
+/// A stored value with its optional deadline, borrowed from the keyspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EntryRef<'a> {
+    value: &'a [u8],
+    ttl: u64,
+}
+
+impl<'a> EntryRef<'a> {
+    pub(crate) fn new(value: &'a [u8], ttl: u64) -> Self {
+        EntryRef { value, ttl }
+    }
+
+    pub fn value(&self) -> &'a [u8] {
+        self.value
+    }
+
+    pub fn expires_at(&self) -> Option<Instant> {
+        (self.ttl != 0).then(|| clock::from_ticks(self.ttl))
+    }
+
+    pub(crate) fn ttl(&self) -> u64 {
+        self.ttl
+    }
+
+    pub(crate) fn is_expired(&self, now: u64) -> bool {
+        self.ttl != 0 && self.ttl <= now
+    }
+
+    /// An owned copy.
+    pub fn to_owned(&self) -> Entry {
+        Entry {
+            value: self.value.to_vec(),
+            expires_at: self.expires_at(),
+        }
+    }
+}
+
+/// A value with its optional deadline, owned (returned by removals).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    value: Vec<u8>,
+    expires_at: Option<Instant>,
+}
+
+impl Entry {
+    pub fn value(&self) -> &[u8] {
+        &self.value
+    }
+
+    pub fn into_value(self) -> Vec<u8> {
+        self.value
+    }
+
+    pub fn expires_at(&self) -> Option<Instant> {
+        self.expires_at
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn varints_round_trip() {
+        for n in [0, 1, 127, 128, 300, 16_383, 16_384, 1 << 29, usize::MAX] {
+            let mut buf = [0u8; 10];
+            let w = put_varint(&mut buf, n);
+            assert_eq!(w, varint_len(n), "{n}");
+            assert_eq!(get_varint(&buf), Some((n, w)));
+        }
+        // Cut short, or longer than any usize.
+        assert_eq!(get_varint(&[0x80]), None);
+        assert_eq!(get_varint(&[0xff; 11]), None);
+    }
+
+    #[test]
+    fn pack_and_read_back() {
+        for (key, value, ttl) in [
+            (&b"key:000000123456"[..], &b"xxx"[..], 0u64),
+            (b"", b"", 0),
+            (b"k", &[7u8; 300][..], 123_456_789),
+            (&[1u8; 200][..], b"v", u64::MAX),
+        ] {
+            let len = packed_len(key.len(), value.len(), ttl);
+            let mut buf = vec![0xAA; len + 5];
+            pack(&mut buf, key, value, ttl);
+            let l = Layout::read(&buf).unwrap();
+            assert_eq!(l.end(), Some(len));
+            assert_eq!(l.key(&buf), key);
+            assert_eq!(l.value(&buf), value);
+            assert_eq!(l.ttl, ttl);
+            // Every shorter cut is rejected, never misread.
+            for cut in 0..len {
+                assert_eq!(Layout::read(&buf[..cut]), None, "cut {cut}");
+            }
+        }
+        assert_eq!(packed_len(16, 3, 0), 22);
+    }
+}
