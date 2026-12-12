@@ -12,7 +12,7 @@ path = "src/main.rs"
 [dependencies]
 ferrite-proto.workspace = true
 ferrite-store.workspace = true
-tokio.workspace = true
+ferrite-io.workspace = true
 
 [lints]
 workspace = true
