@@ -9,7 +9,7 @@
 //! accounting, the expiry heap and the counters in step with the map.
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::BinaryHeap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
@@ -17,7 +17,9 @@ use std::time::Instant;
 pub mod clock;
 pub mod glob;
 pub mod hash;
+mod prefetch;
 pub mod small;
+mod table;
 
 pub use hash::KeyHashBuilder;
 pub use small::SmallBytes;
@@ -70,7 +72,7 @@ fn signed(n: usize) -> isize {
 impl ShardData {
     fn empty(hasher: KeyHashBuilder) -> Self {
         ShardData {
-            map: HashMap::with_hasher(hasher),
+            map: table::Table::with_hasher(hasher),
             ttl_heap: BinaryHeap::new(),
             volatile: 0,
             mem_delta: 0,
@@ -80,7 +82,7 @@ impl ShardData {
 
 #[derive(Debug)]
 struct ShardData {
-    map: HashMap<SmallBytes, Entry, KeyHashBuilder>,
+    map: table::Table,
     /// Deadlines of keys with a TTL, soonest first. Entries go stale when a
     /// key is deleted or its TTL changes; stale ones are skipped on pop and
     /// the heap is rebuilt when they pile up.
