@@ -53,8 +53,6 @@ impl Frame {
 /// Write replies straight into an output buffer, with no intermediate
 /// [`Frame`] and no heap allocation (beyond growing `out`).
 pub mod reply {
-    use std::io::Write;
-
     pub fn ok(out: &mut Vec<u8>) {
         out.extend_from_slice(b"+OK\r\n");
     }
@@ -69,13 +67,43 @@ pub mod reply {
         line(out, b'-', s);
     }
 
+    /// Append `n` in decimal. Hand-written because the standard formatter
+    /// costs several times more, and every integer and bulk reply needs it.
+    pub fn push_u64(out: &mut Vec<u8>, mut n: u64) {
+        let mut digits = [0u8; 20];
+        let mut at = digits.len();
+        loop {
+            at -= 1;
+            if let Some(d) = digits.get_mut(at) {
+                // `n % 10` is below 10, so it fits a digit.
+                *d = b'0' + (n % 10) as u8;
+            }
+            n /= 10;
+            if n == 0 || at == 0 {
+                break;
+            }
+        }
+        out.extend_from_slice(digits.get(at..).unwrap_or_default());
+    }
+
+    /// Append `n` in decimal, with a minus sign if negative.
+    pub fn push_i64(out: &mut Vec<u8>, n: i64) {
+        if n < 0 {
+            out.push(b'-');
+        }
+        push_u64(out, n.unsigned_abs());
+    }
+
     pub fn int(out: &mut Vec<u8>, n: i64) {
-        // Writing into a Vec cannot fail.
-        let _ = write!(out, ":{n}\r\n");
+        out.push(b':');
+        push_i64(out, n);
+        out.extend_from_slice(b"\r\n");
     }
 
     pub fn bulk(out: &mut Vec<u8>, b: &[u8]) {
-        let _ = write!(out, "${}\r\n", b.len());
+        out.push(b'$');
+        push_u64(out, b.len() as u64);
+        out.extend_from_slice(b"\r\n");
         out.extend_from_slice(b);
         out.extend_from_slice(b"\r\n");
     }
@@ -85,7 +113,9 @@ pub mod reply {
     }
 
     pub fn array_len(out: &mut Vec<u8>, n: usize) {
-        let _ = write!(out, "*{n}\r\n");
+        out.push(b'*');
+        push_u64(out, n as u64);
+        out.extend_from_slice(b"\r\n");
     }
 
     fn line(out: &mut Vec<u8>, prefix: u8, s: &str) {

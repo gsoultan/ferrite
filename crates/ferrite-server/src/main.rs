@@ -59,6 +59,9 @@ fn serve(cfg: StartupConfig) -> std::io::Result<()> {
     // Before any thread starts, so every thread inherits the mask and only
     // the main thread takes SIGINT and SIGTERM.
     ferrite_io::signals::block_shutdown_signals()?;
+    // Commands read a shared timestamp that each core refreshes when it
+    // wakes, instead of asking the system clock once per command.
+    ferrite_store::clock::enable_coarse();
     let settings = Settings::new(&cfg.settings).map_err(std::io::Error::other)?;
     let listener = TcpListener::bind((cfg.bind.as_str(), cfg.port))?;
     let local = listener.local_addr()?;
@@ -117,6 +120,7 @@ fn accept_loop(listener: &TcpListener, cores: &[core::Handle]) {
 fn expiry_sweeper(db: &Db) {
     loop {
         std::thread::sleep(Duration::from_millis(100));
+        ferrite_store::clock::tick();
         db.purge_expired(EXPIRE_BUDGET_PER_SHARD);
     }
 }
