@@ -11,7 +11,7 @@ mod server;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -53,58 +53,136 @@ fn main() {
             std::process::exit(2);
         }
     };
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(cfg.threads)
-        .enable_all()
-        .build();
-    let result = match runtime {
-        Ok(rt) => rt.block_on(run(cfg)),
-        Err(e) => Err(e),
-    };
-    if let Err(e) = result {
+    if let Err(e) = serve(cfg) {
         eprintln!("ferrite: {e}");
         std::process::exit(1);
     }
 }
 
-async fn run(cfg: StartupConfig) -> std::io::Result<()> {
+/// Start one event loop per core, then accept connections and hand each
+/// one to the least busy core.
+///
+/// Each core thread runs its own single-threaded runtime. A connection
+/// stays on the core it was given for its whole life: no work stealing,
+/// no task migration, and its buffers stay in that core's cache. One
+/// acceptor balances by open connections, which the kernel's accept race
+/// does not (it left one core with 60% of the work in tests).
+fn serve(cfg: StartupConfig) -> std::io::Result<()> {
     let settings = Settings::new(&cfg.settings).map_err(std::io::Error::other)?;
-    let listener = TcpListener::bind((cfg.bind.as_str(), cfg.port)).await?;
-    let local = listener.local_addr()?;
-    let srv = Arc::new(Server::new(Db::new(), settings, local.port()));
-    println!(
-        "ferrite {} listening on {local} ({} threads)",
-        env!("CARGO_PKG_VERSION"),
-        cfg.threads
-    );
-    if !local.ip().is_loopback() && !srv.settings.has_password() && srv.settings.protected_mode() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(async move {
+        let listener = TcpListener::bind((cfg.bind.as_str(), cfg.port)).await?;
+        let local = listener.local_addr()?;
+        let srv = Arc::new(Server::new(Db::new(), settings, local.port()));
+        let threads = cfg.threads.max(1);
+        let mut cores = Vec::with_capacity(threads);
+        for id in 0..threads {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let load = Arc::new(AtomicUsize::new(0));
+            let srv = Arc::clone(&srv);
+            let core_load = Arc::clone(&load);
+            std::thread::Builder::new()
+                .name(format!("ferrite-core-{id}"))
+                .spawn(move || core_loop(id, rx, srv, core_load))?;
+            cores.push(Core { tx, load });
+        }
         println!(
-            "warning: no password set; protected mode will refuse non-local clients. \
-             Set --requirepass, or --protected-mode no on a trusted network."
+            "ferrite {} listening on {local} ({threads} threads)",
+            env!("CARGO_PKG_VERSION"),
         );
-    }
+        if !local.ip().is_loopback()
+            && !srv.settings.has_password()
+            && srv.settings.protected_mode()
+        {
+            println!(
+                "warning: no password set; protected mode will refuse non-local clients. \
+                 Set --requirepass, or --protected-mode no on a trusted network."
+            );
+        }
 
-    spawn_expiry_sweeper(srv.db.clone());
-
-    let shutdown = shutdown_signal();
-    tokio::pin!(shutdown);
-    loop {
-        tokio::select! {
-            accepted = listener.accept() => match accepted {
-                Ok((socket, peer)) => accept_client(&srv, socket, peer),
-                Err(e) => {
-                    // Usually out of file descriptors. Keep serving existing
-                    // clients and retry shortly instead of exiting.
-                    eprintln!("accept failed: {e}");
-                    tokio::time::sleep(Duration::from_millis(50)).await;
+        spawn_expiry_sweeper(srv.db.clone());
+        let shutdown = shutdown_signal();
+        tokio::pin!(shutdown);
+        let mut next = 0usize;
+        loop {
+            tokio::select! {
+                accepted = listener.accept() => match accepted {
+                    Ok((socket, peer)) => {
+                        next = next.wrapping_add(1);
+                        dispatch(&cores, next, socket, peer);
+                    }
+                    Err(e) => {
+                        // Usually out of file descriptors. Keep serving existing
+                        // clients and retry shortly instead of exiting.
+                        eprintln!("accept failed: {e}");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                },
+                () = &mut shutdown => {
+                    println!("shutting down");
+                    return Ok(());
                 }
-            },
-            () = &mut shutdown => {
-                println!("shutting down");
-                return Ok(());
             }
         }
+    })
+}
+
+/// A core's inbox for new connections, and how many it is serving.
+struct Core {
+    tx: tokio::sync::mpsc::UnboundedSender<(std::net::TcpStream, SocketAddr)>,
+    load: Arc<AtomicUsize>,
+}
+
+/// Give `socket` to the core with the fewest open connections; `turn`
+/// rotates the starting point so ties spread out.
+fn dispatch(cores: &[Core], turn: usize, socket: TcpStream, peer: SocketAddr) {
+    let n = cores.len().max(1);
+    let best = (0..n).map(|i| (turn.wrapping_add(i)) % n).min_by_key(|&i| {
+        cores
+            .get(i)
+            .map_or(usize::MAX, |c| c.load.load(Ordering::Relaxed))
+    });
+    let (Some(core), Ok(std_socket)) = (best.and_then(|i| cores.get(i)), socket.into_std()) else {
+        return;
+    };
+    core.load.fetch_add(1, Ordering::Relaxed);
+    if core.tx.send((std_socket, peer)).is_err() {
+        core.load.fetch_sub(1, Ordering::Relaxed);
     }
+}
+
+/// One core's event loop: serve the connections it is handed, all on
+/// this thread. Returns if the runtime cannot be built or the acceptor
+/// goes away.
+fn core_loop(
+    id: usize,
+    mut inbox: tokio::sync::mpsc::UnboundedReceiver<(std::net::TcpStream, SocketAddr)>,
+    srv: Arc<Server>,
+    load: Arc<AtomicUsize>,
+) {
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("core {id}: cannot start: {e}");
+            return;
+        }
+    };
+    rt.block_on(async move {
+        while let Some((socket, peer)) = inbox.recv().await {
+            match TcpStream::from_std(socket) {
+                Ok(socket) => accept_client(&srv, socket, peer, Arc::clone(&load)),
+                Err(e) => {
+                    load.fetch_sub(1, Ordering::Relaxed);
+                    eprintln!("core {id}: {e}");
+                }
+            }
+        }
+    });
 }
 
 /// Resolves on Ctrl-C, or SIGTERM on Unix (what `docker stop` sends).
@@ -130,11 +208,20 @@ async fn shutdown_signal() {
     }
 }
 
-fn accept_client(srv: &Arc<Server>, socket: TcpStream, peer: SocketAddr) {
+fn accept_client(srv: &Arc<Server>, socket: TcpStream, peer: SocketAddr, load: Arc<AtomicUsize>) {
     let stats = &srv.stats;
     stats.total_connections.fetch_add(1, Ordering::Relaxed);
     let srv = Arc::clone(srv);
     tokio::spawn(async move {
+        // Tell the acceptor this core has one fewer client, however the
+        // task ends.
+        struct Leave(Arc<AtomicUsize>);
+        impl Drop for Leave {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+        let _leave = Leave(load);
         let mut socket = socket;
         if let Some(reason) = refuse_reason(&srv, peer) {
             srv.stats
