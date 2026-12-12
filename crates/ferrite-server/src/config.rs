@@ -166,18 +166,17 @@ pub fn apply_setting(s: &mut InitialSettings, name: &str, value: &str) -> Result
     Ok(())
 }
 
-/// Map a Redis policy name to what this version implements.
-///
-/// LRU and LFU are accepted so existing configs work, but until the own
-/// hash table lands (plan milestone M4) they evict like their `random` and
-/// `volatile-ttl` counterparts.
+/// Map a Redis policy name to the policy.
 pub fn policy_from_name(name: &str) -> Result<EvictionPolicy, String> {
     match name.to_ascii_lowercase().as_str() {
         "noeviction" => Ok(EvictionPolicy::NoEviction),
-        "allkeys-random" | "allkeys-lru" | "allkeys-lfu" => Ok(EvictionPolicy::AllKeysRandom),
-        "volatile-ttl" | "volatile-lru" | "volatile-lfu" | "volatile-random" => {
-            Ok(EvictionPolicy::VolatileTtl)
-        }
+        "allkeys-random" => Ok(EvictionPolicy::AllKeysRandom),
+        "allkeys-lru" => Ok(EvictionPolicy::AllKeysLru),
+        "allkeys-lfu" => Ok(EvictionPolicy::AllKeysLfu),
+        "volatile-random" => Ok(EvictionPolicy::VolatileRandom),
+        "volatile-lru" => Ok(EvictionPolicy::VolatileLru),
+        "volatile-lfu" => Ok(EvictionPolicy::VolatileLfu),
+        "volatile-ttl" => Ok(EvictionPolicy::VolatileTtl),
         other => Err(format!("invalid maxmemory-policy '{other}'")),
     }
 }
@@ -230,8 +229,8 @@ OPTIONS (also valid as `name value` lines in a config file):
     --requirepass <password>    require AUTH before other commands
     --maxclients <n>            maximum connected clients (default 10000)
     --maxmemory <size>          memory limit, e.g. 512mb, 2gb (default 0 = none)
-    --maxmemory-policy <name>   noeviction | allkeys-random | volatile-ttl
-                                (allkeys-lru/lfu and volatile-lru/lfu/random accepted)
+    --maxmemory-policy <name>   noeviction | allkeys-lru | allkeys-lfu | allkeys-random
+                                | volatile-lru | volatile-lfu | volatile-random | volatile-ttl
     --protected-mode <yes|no>   refuse remote clients when no password is set (default yes)
     --version                   print the version
 ",

@@ -49,7 +49,7 @@ const NEW_GROUP: Group = Group {
 };
 
 /// Where an entry sits in the table: group and slot.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Pos {
     group: usize,
     slot: usize,
@@ -264,6 +264,63 @@ impl Table {
         b.get_mut(l.value_start()..l.value_start() + l.value_len)
     }
 
+    /// The access bytes of the entry at `pos` (see [`crate::access`]).
+    pub fn access(&self, pos: Pos) -> Option<u16> {
+        let b = self.arena.bytes(self.handle(pos)?);
+        let raw = b.get(entry::ACCESS_AT..entry::ACCESS_AT + 2)?;
+        Some(u16::from_le_bytes([*raw.first()?, *raw.get(1)?]))
+    }
+
+    /// Record a use of the entry at `pos`.
+    pub fn set_access(&mut self, pos: Pos, access: u16) {
+        if let Some(h) = self.handle(pos)
+            && let Some(dst) = self
+                .arena
+                .bytes_mut(h)
+                .get_mut(entry::ACCESS_AT..entry::ACCESS_AT + 2)
+        {
+            dst.copy_from_slice(&access.to_le_bytes());
+        }
+    }
+
+    /// Up to `out.len()` entries for which `keep` holds, from a pseudo-random
+    /// place in the table: `start` picks the first group, and groups follow
+    /// in order (keys are spread by hash, so neighbours are as random as
+    /// any). Visits at most `max_groups` groups. Returns how many it found.
+    pub fn sample(
+        &self,
+        start: usize,
+        max_groups: usize,
+        out: &mut [Pos],
+        mut keep: impl FnMut(EntryRef<'_>) -> bool,
+    ) -> usize {
+        let groups = self.groups.len();
+        if groups == 0 || self.len == 0 {
+            return 0;
+        }
+        let mut found = 0;
+        for i in 0..groups.min(max_groups) {
+            let gi = (start + i) & (groups - 1);
+            let Some(g) = self.groups.get(gi) else {
+                continue;
+            };
+            for slot in 0..GROUP {
+                if byte(g.ctrl, slot) & 0x80 != 0 {
+                    continue;
+                }
+                let pos = Pos { group: gi, slot };
+                if self.entry(pos).is_some_and(&mut keep) {
+                    let Some(o) = out.get_mut(found) else {
+                        return found;
+                    };
+                    *o = pos;
+                    found += 1;
+                }
+            }
+        }
+        found
+    }
+
     /// Bytes the entry at `pos` occupies, its share of the table included.
     pub fn footprint(&self, pos: Pos) -> usize {
         self.handle(pos)
@@ -272,12 +329,12 @@ impl Table {
 
     /// Add `key`, which must not be present. Returns where it went, or
     /// `None` if the arena is full (see [`Arena::alloc`]).
-    pub fn insert_new(&mut self, key: &[u8], value: &[u8], ttl: u64) -> Option<Pos> {
+    pub fn insert_new(&mut self, key: &[u8], value: &[u8], ttl: u64, access: u16) -> Option<Pos> {
         let hash = self.hasher.hash_bytes(key);
         let h = self
             .arena
             .alloc(entry::packed_len(key.len(), value.len(), ttl))?;
-        entry::pack(self.arena.bytes_mut(h), key, value, ttl);
+        entry::pack(self.arena.bytes_mut(h), key, value, ttl, access);
         if self.growth_left == 0 {
             self.resize();
         }
@@ -368,7 +425,7 @@ impl Table {
         let after = self.arena.footprint(h);
         let delta = signed(after) - signed(before);
         let b = self.arena.bytes_mut(h);
-        entry::write_header(b, key_len, value_len, ttl);
+        entry::write_header(b, key_len, value_len, ttl, old.access);
         Some((delta, b.get_mut(header + key_len..total)?))
     }
 
@@ -500,7 +557,7 @@ mod tests {
                 t.reshape(p, v.len(), ttl).unwrap().1.copy_from_slice(v);
             }
             None => {
-                t.insert_new(key, v, 0).unwrap();
+                t.insert_new(key, v, 0, 0).unwrap();
             }
         }
     }
@@ -539,7 +596,7 @@ mod tests {
         let mut t = table();
         assert!(t.get(b"a").is_none());
         assert!(t.find(b"a").is_none());
-        let p = t.insert_new(b"a", b"1", 0).unwrap();
+        let p = t.insert_new(b"a", b"1", 0, 0).unwrap();
         assert_eq!(t.find(b"a"), Some(p));
         assert_eq!(value(&t, b"a"), Some(b"1".to_vec()));
         // Grow the value through every storage: chunk, bigger chunk, own
@@ -581,7 +638,7 @@ mod tests {
         let mut t = table();
         for i in 0..50_000u32 {
             let k = format!("key:{i}");
-            t.insert_new(k.as_bytes(), k.as_bytes(), 0).unwrap();
+            t.insert_new(k.as_bytes(), k.as_bytes(), 0, 0).unwrap();
         }
         assert_eq!(t.len(), 50_000);
         // Never more than 7/8 full, never less than 7/16.
@@ -602,7 +659,7 @@ mod tests {
         let mut t = table();
         for i in 0..200_000u32 {
             let k = format!("k{i}");
-            t.insert_new(k.as_bytes(), b"v", 0).unwrap();
+            t.insert_new(k.as_bytes(), b"v", 0, 0).unwrap();
             if i >= 100 {
                 let gone = format!("k{}", i - 100);
                 assert!(del(&mut t, gone.as_bytes()).is_some());
