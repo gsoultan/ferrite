@@ -425,7 +425,55 @@ mod tests {
                 }
                 parse_only = parse_only.min(start.elapsed().as_nanos() as f64 / keys as f64);
             }
-            println!("{name}: {best:.0} ns per command, of which parsing {parse_only:.0}");
+            // The same work in batches of 16 with the keys announced
+            // first, as the connection does for pipelined commands.
+            let mut batched = f64::MAX;
+            let mut starts: Vec<(usize, usize)> = Vec::new();
+            let mut ranges: Vec<(usize, usize)> = Vec::new();
+            for _ in 0..20 {
+                let start = std::time::Instant::now();
+                let mut pos = 0;
+                while pos < wire.len() {
+                    starts.clear();
+                    ranges.clear();
+                    while starts.len() < 16 && pos < wire.len() {
+                        let pending = &wire[pos..];
+                        let used = parser.parse_next(pending).unwrap();
+                        starts.push((pos, ranges.len()));
+                        ranges.extend_from_slice(parser.ranges());
+                        pos += used;
+                    }
+                    let keys: Vec<&[u8]> = starts
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, &(at, first))| {
+                            let end = starts.get(i + 1).map_or(ranges.len(), |n| n.1);
+                            ranges[first..end].get(1).map(|&(a, b)| &wire[at..][a..b])
+                        })
+                        .collect();
+                    srv.db.prefetch_batch(&keys);
+                    for (i, &(at, first)) in starts.iter().enumerate() {
+                        let end = starts.get(i + 1).map_or(ranges.len(), |n| n.1);
+                        with_args(&wire[at..], &ranges[first..end], |a| {
+                            execute(
+                                &mut Ctx {
+                                    srv: &srv,
+                                    sess: &mut sess,
+                                },
+                                a,
+                                &mut out,
+                            )
+                        });
+                    }
+                    if out.len() > 60_000 {
+                        out.clear();
+                    }
+                }
+                batched = batched.min(start.elapsed().as_nanos() as f64 / keys as f64);
+            }
+            println!(
+                "{name}: {best:.0} ns per command ({batched:.0} batched), of which parsing {parse_only:.0}"
+            );
         }
     }
 

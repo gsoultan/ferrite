@@ -19,6 +19,7 @@
 #   CLIENT_THREADS redis-benchmark threads (default 2); raise it with THREADS,
 #             or the client, not the server, sets the ceiling
 #   KEYSPACE  random key range (default 100000)
+#   SMALL_KEYS keys stored for the memory-per-key test (default 1000000; 0 skips it)
 #   ONLY      space-separated subset of: ferrite redis valkey dragonfly
 #   DRAGONFLY_ARGS extra Dragonfly flags, e.g. --force_epoll where io_uring is missing
 #   OUT       results file (default bench/results-<engine>.md)
@@ -35,6 +36,7 @@ REQUESTS=${REQUESTS:-500000}
 CLIENTS=${CLIENTS:-50}
 CLIENT_THREADS=${CLIENT_THREADS:-2}
 KEYSPACE=${KEYSPACE:-100000}
+SMALL_KEYS=${SMALL_KEYS:-1000000}
 ONLY=${ONLY:-ferrite redis valkey dragonfly}
 OUT=${OUT:-bench/results-$ENGINE.md}
 PORT=16379
@@ -205,6 +207,18 @@ for name in $ONLY; do
   read -r cpu1 loaded_rss < <(usage)
   cpu_used=$((cpu1 - cpu0))
   res="| $name ${version:-} | $(mib "$idle_rss") | $(mib "$loaded_rss") | $(awk -v u="$cpu_used" 'BEGIN { printf "%.1f s", u / 1e6 }') | $(awk -v u="$cpu_used" -v n="$total" 'BEGIN { printf "%.2f", n ? u / n : 0 }') |"
+  # Memory per small key, on a fresh server so memory freed by the tests
+  # above does not count: SMALL_KEYS keys of 16 bytes with 3-byte values.
+  if [ "$SMALL_KEYS" -gt 0 ]; then
+    start_server "$name"
+    sleep 1
+    read -r _ empty_rss < <(usage)
+    redis-benchmark -h "$HOST" -p "$PORT" -n $((SMALL_KEYS * 12)) -c "$CLIENTS" -r "$SMALL_KEYS" \
+      --threads "$CLIENT_THREADS" -q -t set -P 32 >/dev/null
+    keys=$(redis-cli -h "$HOST" -p "$PORT" dbsize | tr -d '\r')
+    read -r _ full_rss < <(usage)
+    res+=" $(mib "$full_rss") | $(awk -v a="$empty_rss" -v b="$full_rss" -v k="$keys" 'BEGIN { printf "%.0f", k ? (b - a) / k : 0 }') |"
+  fi
   rows+=("$row")
   res_rows+=("$res")
   echo "$row"
@@ -224,8 +238,15 @@ done
   printf '%s\n' "${rows[@]}"
   echo
   echo "Resources (lower is better). Memory is resident memory at start, and after the last test with $KEYSPACE keys of 1 KB. CPU is the server's total over every test above, and per request."
-  echo
-  echo "| server | memory at start | memory with $KEYSPACE x 1 KB | CPU time | CPU µs per request |"
-  echo "|---|---:|---:|---:|---:|"
+  if [ "$SMALL_KEYS" -gt 0 ]; then
+    echo "The last two columns come from a fresh server filled with $SMALL_KEYS keys of 16 bytes holding 3-byte values: its memory, and bytes per key above its empty size."
+    echo
+    echo "| server | memory at start | memory with $KEYSPACE x 1 KB | CPU time | CPU µs per request | memory with $SMALL_KEYS small keys | bytes per small key |"
+    echo "|---|---:|---:|---:|---:|---:|---:|"
+  else
+    echo
+    echo "| server | memory at start | memory with $KEYSPACE x 1 KB | CPU time | CPU µs per request |"
+    echo "|---|---:|---:|---:|---:|"
+  fi
   printf '%s\n' "${res_rows[@]}"
 } | tee "$OUT"
