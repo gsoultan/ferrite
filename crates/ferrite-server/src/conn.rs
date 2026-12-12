@@ -62,6 +62,41 @@ pub struct Conn {
     paused: bool,
 }
 
+/// Commands parsed ahead of running them at most this many at a time, so
+/// the keyspace can start loading all their keys before the first runs.
+const BATCH: usize = 16;
+
+/// Buffers one core shares between all its connections. Nothing in them
+/// outlives the handling of one readiness event.
+pub struct Scratch {
+    /// Where socket reads land.
+    read: Vec<u8>,
+    /// Per parsed command: its offset in the buffer and the index of its
+    /// first argument range in `ranges`.
+    starts: Vec<(usize, usize)>,
+    /// Argument ranges of the parsed commands, relative to their command.
+    ranges: Vec<(usize, usize)>,
+}
+
+impl Scratch {
+    pub fn new() -> Self {
+        Scratch {
+            read: vec![0; SHARED_READ_BUFFER],
+            starts: Vec::with_capacity(BATCH),
+            ranges: Vec::with_capacity(BATCH * 4),
+        }
+    }
+}
+
+/// How filling a batch ended.
+enum Fill {
+    /// The batch is full; more commands may follow.
+    Full,
+    /// The buffer ends inside a command (or is used up).
+    Incomplete,
+    Invalid(String),
+}
+
 /// What the parse loop does after one command ran.
 enum Step {
     Continue,
@@ -92,12 +127,12 @@ impl Conn {
         self.out.len().saturating_sub(self.sent)
     }
 
-    /// Handle a readiness event. `scratch` is the core's shared read
-    /// buffer; nothing in it outlives this call.
+    /// Handle a readiness event. `scratch` holds the core's shared
+    /// buffers; nothing in them outlives this call.
     pub fn on_ready(
         &mut self,
         srv: &Server,
-        scratch: &mut [u8],
+        scratch: &mut Scratch,
         readable: bool,
         writable: bool,
     ) -> Status {
@@ -114,7 +149,7 @@ impl Conn {
         // Commands may be waiting in the buffer from before output filled
         // up; run them now that there is room.
         if self.pending_output() < MAX_PENDING_OUTPUT && self.filled > 0 {
-            if self.serve_buffered(srv) == Status::Close {
+            if self.serve_buffered(srv, scratch) == Status::Close {
                 return Status::Close;
             }
             if self.flush() == Status::Close {
@@ -143,7 +178,7 @@ impl Conn {
         self.flush()
     }
 
-    fn read_and_serve(&mut self, srv: &Server, scratch: &mut [u8]) -> Status {
+    fn read_and_serve(&mut self, srv: &Server, scratch: &mut Scratch) -> Status {
         loop {
             if self.closing || self.pending_output() >= MAX_PENDING_OUTPUT {
                 // The writable event resumes reading.
@@ -153,20 +188,25 @@ impl Conn {
             let drained = if self.filled == 0 {
                 // Nothing half-received: read into the shared buffer and
                 // run the commands where they landed.
-                let n = match self.socket.read(scratch) {
+                let n = match self.socket.read(&mut scratch.read) {
                     Ok(0) => return Status::Close,
                     Ok(n) => n,
                     Err(e) if e.kind() == ErrorKind::WouldBlock => return Status::Open,
                     Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                     Err(_) => return Status::Close,
                 };
-                let data = scratch.get(..n).unwrap_or_default();
-                let (status, consumed) = self.run_commands(srv, data);
+                let Scratch {
+                    read,
+                    starts,
+                    ranges,
+                } = scratch;
+                let data = read.get(..n).unwrap_or_default();
+                let (status, consumed) = self.run_commands(srv, data, starts, ranges);
                 if status == Status::Close {
                     return Status::Close;
                 }
                 self.keep_tail(data.get(consumed..).unwrap_or_default());
-                n < scratch.len()
+                n < read.len()
             } else {
                 // The rest of a half-received command goes after its start.
                 if self.filled == self.input.len() {
@@ -191,7 +231,7 @@ impl Conn {
                     Err(_) => return Status::Close,
                 };
                 self.filled += n;
-                if self.serve_buffered(srv) == Status::Close {
+                if self.serve_buffered(srv, scratch) == Status::Close {
                     return Status::Close;
                 }
                 n < space
@@ -228,10 +268,14 @@ impl Conn {
 
     /// Run the commands in this connection's own buffer and move what is
     /// left to its front; the parser resumes from there.
-    fn serve_buffered(&mut self, srv: &Server) -> Status {
+    fn serve_buffered(&mut self, srv: &Server, scratch: &mut Scratch) -> Status {
         let input = std::mem::take(&mut self.input);
-        let (status, consumed) =
-            self.run_commands(srv, input.get(..self.filled).unwrap_or_default());
+        let (status, consumed) = self.run_commands(
+            srv,
+            input.get(..self.filled).unwrap_or_default(),
+            &mut scratch.starts,
+            &mut scratch.ranges,
+        );
         self.input = input;
         if consumed > 0 {
             self.input.copy_within(consumed..self.filled, 0);
@@ -245,60 +289,116 @@ impl Conn {
 
     /// Run every complete command in `buf`, stopping early if output piles
     /// up. Returns how many bytes were used.
-    fn run_commands(&mut self, srv: &Server, buf: &[u8]) -> (Status, usize) {
+    ///
+    /// Commands are parsed a batch at a time. When a batch holds more than
+    /// one (a pipeline), the keyspace is told every key first, so the
+    /// memory the commands need is on its way before the first one runs.
+    fn run_commands(
+        &mut self,
+        srv: &Server,
+        buf: &[u8],
+        starts: &mut Vec<(usize, usize)>,
+        ranges: &mut Vec<(usize, usize)>,
+    ) -> (Status, usize) {
         let mut consumed = 0;
         let mut commands = 0u64;
         let mut status = Status::Open;
-        loop {
+        'batches: loop {
+            if self.make_room() == Status::Close {
+                status = Status::Close;
+                break;
+            }
             if self.pending_output() >= MAX_PENDING_OUTPUT {
-                // Try to make room before running more.
-                if self.flush() == Status::Close {
-                    status = Status::Close;
-                    break;
+                break;
+            }
+            // Parse up to a batch of commands.
+            starts.clear();
+            ranges.clear();
+            let mut parsed = consumed;
+            let fill = loop {
+                if starts.len() == BATCH {
+                    break Fill::Full;
                 }
-                if self.pending_output() >= MAX_PENDING_OUTPUT {
-                    break;
+                let pending = buf.get(parsed..).unwrap_or_default();
+                match self.parser.parse_next(pending) {
+                    Ok(used) => {
+                        if !self.parser.ranges().is_empty() {
+                            starts.push((parsed, ranges.len()));
+                            ranges.extend_from_slice(self.parser.ranges());
+                        }
+                        parsed += used;
+                    }
+                    Err(ParseError::Incomplete) => break Fill::Incomplete,
+                    Err(ParseError::Invalid(msg)) => break Fill::Invalid(msg),
+                }
+            };
+            let args_of = |i: usize| {
+                let (at, first) = starts.get(i).copied().unwrap_or_default();
+                let end = starts.get(i + 1).map_or(ranges.len(), |next| next.1);
+                (
+                    buf.get(at..).unwrap_or_default(),
+                    ranges.get(first..end).unwrap_or_default(),
+                )
+            };
+            if starts.len() > 1 {
+                for i in 0..starts.len() {
+                    let (bytes, args) = args_of(i);
+                    if let Some(key) = args.get(1).and_then(|&(s, e)| bytes.get(s..e)) {
+                        srv.db.prefetch(key);
+                    }
                 }
             }
-            let pending = buf.get(consumed..).unwrap_or_default();
-            match self.parser.parse_next(pending) {
-                Ok(used) => {
-                    consumed += used;
-                    if self.parser.ranges().is_empty() {
-                        continue;
+            for i in 0..starts.len() {
+                if i > 0 && self.pending_output() >= MAX_PENDING_OUTPUT {
+                    if self.make_room() == Status::Close {
+                        status = Status::Close;
+                        break 'batches;
                     }
-                    commands += 1;
-                    let out = &mut self.out;
-                    let sess = &mut self.sess;
-                    // Arguments are slices of the read buffer: no copies.
-                    let step = cmd::with_args(pending, self.parser.ranges(), |args| {
-                        if looks_like_http(args) {
-                            return Step::Drop;
-                        }
-                        if args
-                            .first()
-                            .is_some_and(|a| a.eq_ignore_ascii_case(b"QUIT"))
-                        {
-                            reply::ok(out);
-                            return Step::Quit;
-                        }
-                        cmd::execute(&mut cmd::Ctx { srv, sess }, args, out);
-                        Step::Continue
-                    });
-                    match step {
-                        Step::Continue => {}
-                        Step::Quit => {
-                            self.closing = true;
-                            break;
-                        }
-                        Step::Drop => {
-                            status = Status::Close;
-                            break;
-                        }
+                    if self.pending_output() >= MAX_PENDING_OUTPUT {
+                        // Leave the rest of the batch in the buffer; it is
+                        // parsed again once the client reads its replies.
+                        consumed = starts.get(i).map_or(parsed, |s| s.0);
+                        self.parser.reset();
+                        break 'batches;
                     }
                 }
-                Err(ParseError::Incomplete) => break,
-                Err(ParseError::Invalid(msg)) => {
+                commands += 1;
+                let (bytes, args) = args_of(i);
+                let out = &mut self.out;
+                let sess = &mut self.sess;
+                // Arguments are slices of the read buffer: no copies.
+                let step = cmd::with_args(bytes, args, |args| {
+                    if looks_like_http(args) {
+                        return Step::Drop;
+                    }
+                    if args
+                        .first()
+                        .is_some_and(|a| a.eq_ignore_ascii_case(b"QUIT"))
+                    {
+                        reply::ok(out);
+                        return Step::Quit;
+                    }
+                    cmd::execute(&mut cmd::Ctx { srv, sess }, args, out);
+                    Step::Continue
+                });
+                match step {
+                    Step::Continue => {}
+                    Step::Quit => {
+                        self.closing = true;
+                        consumed = parsed;
+                        break 'batches;
+                    }
+                    Step::Drop => {
+                        status = Status::Close;
+                        break 'batches;
+                    }
+                }
+            }
+            consumed = parsed;
+            match fill {
+                Fill::Full => {}
+                Fill::Incomplete => break,
+                Fill::Invalid(msg) => {
                     // Like Redis: report the protocol error and close.
                     Frame::err(format!("ERR Protocol error: {msg}")).encode(&mut self.out);
                     self.closing = true;
@@ -310,6 +410,14 @@ impl Conn {
             .total_commands
             .fetch_add(commands, Ordering::Relaxed);
         (status, consumed)
+    }
+
+    /// If too many reply bytes are waiting, try to send some.
+    fn make_room(&mut self) -> Status {
+        if self.pending_output() >= MAX_PENDING_OUTPUT {
+            return self.flush();
+        }
+        Status::Open
     }
 
     /// Write as much pending output as the socket takes.

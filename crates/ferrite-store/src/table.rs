@@ -112,11 +112,13 @@ impl Table {
         self.len
     }
 
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
 
-    /// Slots allocated (for memory reports and tests).
+    /// Slots allocated.
+    #[cfg(test)]
     pub fn capacity(&self) -> usize {
         self.slots.len()
     }
@@ -183,6 +185,7 @@ impl Table {
         self.slots.get_mut(i)?.as_mut().map(|(_, e)| e)
     }
 
+    #[cfg(test)]
     pub fn contains_key(&self, key: &[u8]) -> bool {
         self.find(self.hasher.hash_bytes(key), key).is_some()
     }
@@ -247,7 +250,9 @@ impl Table {
         };
         let old = std::mem::take(&mut self.slots);
         self.ctrl = vec![ALL_EMPTY; groups];
-        self.slots = std::iter::repeat_with(|| None).take(groups * GROUP).collect();
+        self.slots = std::iter::repeat_with(|| None)
+            .take(groups * GROUP)
+            .collect();
         self.growth_left = groups * GROUP / 8 * 7;
         for (key, entry) in old.into_iter().flatten() {
             let hash = self.hasher.hash_bytes(key.as_slice());
@@ -327,7 +332,10 @@ mod tests {
         let mut t = table();
         assert!(t.get(b"a").is_none());
         assert!(t.remove(b"a").is_none());
-        assert!(t.insert(SmallBytes::from_slice(b"a"), entry(b"1")).is_none());
+        assert!(
+            t.insert(SmallBytes::from_slice(b"a"), entry(b"1"))
+                .is_none()
+        );
         assert_eq!(t.get(b"a").map(Entry::value), Some(&b"1"[..]));
         let old = t.insert(SmallBytes::from_slice(b"a"), entry(b"2"));
         assert_eq!(old.as_ref().map(Entry::value), Some(&b"1"[..]));

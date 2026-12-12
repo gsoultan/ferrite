@@ -453,6 +453,20 @@ impl Db {
     }
 
     /// Lock the shard that owns `key`.
+    /// Start loading the memory a command on `key` will read, without
+    /// waiting for it. Called for every command of a pipelined batch before
+    /// the first one runs, so their cache misses overlap. Skips the hint if
+    /// the shard is busy.
+    #[inline]
+    pub fn prefetch(&self, key: &[u8]) {
+        let hash = self.hasher.hash_bytes(key);
+        let idx = ((hash >> SHARD_SHIFT) as usize) & (SHARDS - 1);
+        if let Some(Ok(shard)) = self.shards.get(idx).map(Mutex::try_lock) {
+            shard.map.prefetch(hash);
+        }
+    }
+
+    /// Lock the shard that owns `key`.
     pub fn lock(&self, key: &[u8]) -> ShardGuard<'_> {
         self.lock_index(self.shard_index(key), clock::now())
     }
