@@ -3,27 +3,29 @@
 use std::sync::atomic::Ordering;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use ferrite_proto::Frame;
+use ferrite_proto::{Frame, reply};
 use ferrite_store::glob;
 
 use super::{COMMANDS, Ctx, is, not_integer, parse_i64, shorten, syntax_error, wrong_args};
 use crate::config::apply_setting;
 
-pub fn ping(_cx: &mut Ctx<'_>, a: &[Vec<u8>]) -> Frame {
+pub fn ping(_cx: &mut Ctx<'_>, a: &[&[u8]], out: &mut Vec<u8>) {
     match a {
-        [_] => Frame::Simple("PONG".into()),
-        [_, msg] => Frame::Bulk(msg.clone()),
-        _ => wrong_args("ping"),
+        [_] => reply::simple(out, "PONG"),
+        [_, msg] => reply::bulk(out, msg),
+        _ => wrong_args("ping").encode(out),
     }
 }
 
-pub fn echo(_cx: &mut Ctx<'_>, a: &[Vec<u8>]) -> Frame {
-    let [_, msg] = a else { return syntax_error() };
-    Frame::Bulk(msg.clone())
+pub fn echo(_cx: &mut Ctx<'_>, a: &[&[u8]], out: &mut Vec<u8>) {
+    match a {
+        [_, msg] => reply::bulk(out, msg),
+        _ => syntax_error().encode(out),
+    }
 }
 
 /// Only database 0 exists for now.
-pub fn select(_cx: &mut Ctx<'_>, a: &[Vec<u8>]) -> Frame {
+pub fn select(_cx: &mut Ctx<'_>, a: &[&[u8]]) -> Frame {
     let [_, db] = a else { return syntax_error() };
     match parse_i64(db) {
         Some(0) => Frame::ok(),
@@ -58,7 +60,7 @@ fn check_password(cx: &mut Ctx<'_>, user: Option<&[u8]>, pass: &[u8]) -> Frame {
     }
 }
 
-pub fn auth(cx: &mut Ctx<'_>, a: &[Vec<u8>]) -> Frame {
+pub fn auth(cx: &mut Ctx<'_>, a: &[&[u8]]) -> Frame {
     match a {
         [_, pass] => check_password(cx, None, pass),
         [_, user, pass] => check_password(cx, Some(user), pass),
@@ -68,7 +70,7 @@ pub fn auth(cx: &mut Ctx<'_>, a: &[Vec<u8>]) -> Frame {
 
 /// HELLO [protover [AUTH username password] [SETNAME clientname]]
 /// Only RESP2 is supported for now.
-pub fn hello(cx: &mut Ctx<'_>, a: &[Vec<u8>]) -> Frame {
+pub fn hello(cx: &mut Ctx<'_>, a: &[&[u8]]) -> Frame {
     let mut rest = a.get(1..).unwrap_or_default();
     if let Some((ver, tail)) = rest.split_first() {
         match parse_i64(ver) {
@@ -88,7 +90,7 @@ pub fn hello(cx: &mut Ctx<'_>, a: &[Vec<u8>]) -> Frame {
                 rest = more;
             }
             [name, more @ ..] if is(opt, "SETNAME") => {
-                cx.sess.name = Some(name.clone());
+                cx.sess.name = Some(name.to_vec());
                 rest = more;
             }
             _ => return syntax_error(),
@@ -129,7 +131,7 @@ fn human(bytes: usize) -> String {
     format!("{v:.2}{}", UNITS.get(u).copied().unwrap_or("B"))
 }
 
-pub fn info(cx: &mut Ctx<'_>, a: &[Vec<u8>]) -> Frame {
+pub fn info(cx: &mut Ctx<'_>, a: &[&[u8]]) -> Frame {
     let wanted: Vec<String> = a
         .iter()
         .skip(1)
@@ -226,7 +228,7 @@ fn config_values(cx: &Ctx<'_>) -> Vec<(&'static str, String)> {
     ]
 }
 
-pub fn config(cx: &mut Ctx<'_>, a: &[Vec<u8>]) -> Frame {
+pub fn config(cx: &mut Ctx<'_>, a: &[&[u8]]) -> Frame {
     let [_, sub, args @ ..] = a else {
         return syntax_error();
     };
@@ -278,7 +280,7 @@ pub fn config(cx: &mut Ctx<'_>, a: &[Vec<u8>]) -> Frame {
     }
 }
 
-pub fn client(cx: &mut Ctx<'_>, a: &[Vec<u8>]) -> Frame {
+pub fn client(cx: &mut Ctx<'_>, a: &[&[u8]]) -> Frame {
     let [_, sub, args @ ..] = a else {
         return syntax_error();
     };
@@ -287,7 +289,7 @@ pub fn client(cx: &mut Ctx<'_>, a: &[Vec<u8>]) -> Frame {
     } else if is(sub, "SETNAME") {
         match args {
             [name] if !name.iter().any(|b| *b == b' ' || !b.is_ascii_graphic()) => {
-                cx.sess.name = (!name.is_empty()).then(|| name.clone());
+                cx.sess.name = (!name.is_empty()).then(|| name.to_vec());
                 Frame::ok()
             }
             [_] => Frame::err(
@@ -325,7 +327,7 @@ pub fn client(cx: &mut Ctx<'_>, a: &[Vec<u8>]) -> Frame {
     }
 }
 
-pub fn command(_cx: &mut Ctx<'_>, a: &[Vec<u8>]) -> Frame {
+pub fn command(_cx: &mut Ctx<'_>, a: &[&[u8]]) -> Frame {
     match a.get(1) {
         Some(sub) if is(sub, "COUNT") => {
             Frame::Integer(i64::try_from(COMMANDS.len()).unwrap_or(i64::MAX))
@@ -341,7 +343,7 @@ pub fn command(_cx: &mut Ctx<'_>, a: &[Vec<u8>]) -> Frame {
     }
 }
 
-pub fn time(_cx: &mut Ctx<'_>, _a: &[Vec<u8>]) -> Frame {
+pub fn time(_cx: &mut Ctx<'_>, _a: &[&[u8]]) -> Frame {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();

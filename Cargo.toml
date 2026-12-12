@@ -12,8 +12,8 @@ repository = "https://github.com/gsoultan/ferrite"
 ferrite-proto = { path = "crates/ferrite-proto" }
 ferrite-store = { path = "crates/ferrite-store" }
 ferrite-io = { path = "crates/ferrite-io" }
-# Temporary: the server still runs on tokio until ferrite-io's own reactor beats it.
-tokio = { version = "1.54.1", features = ["full"] }
+# Raw OS bindings for the reactor (epoll, kqueue, signals). Bindings only, no runtime.
+libc = "0.2.191"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

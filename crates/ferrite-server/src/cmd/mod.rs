@@ -1,6 +1,9 @@
 //! Command dispatch: a static table maps each command name to its handler,
 //! arity and flags. Handlers receive the full argument list (name first)
-//! and return a reply.
+//! as slices of the connection's read buffer.
+//!
+//! Hot commands (GET, SET, MGET, INCR...) write their reply straight into
+//! the output buffer; the rest return a [`Frame`] that is then encoded.
 //!
 //! Adding a command is one handler function plus one row in [`COMMANDS`].
 
@@ -8,7 +11,8 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use ferrite_proto::Frame;
+use ferrite_proto::{Frame, reply};
+use ferrite_store::KeyHashBuilder;
 
 use crate::server::{Server, Session};
 
@@ -22,7 +26,14 @@ pub struct Ctx<'a> {
     pub sess: &'a mut Session,
 }
 
-type Handler = fn(&mut Ctx<'_>, &[Vec<u8>]) -> Frame;
+/// A command implementation.
+#[derive(Clone, Copy)]
+enum Handler {
+    /// Returns a reply value, which is then encoded.
+    Frame(fn(&mut Ctx<'_>, &[&[u8]]) -> Frame),
+    /// Writes its reply into the output buffer itself (no allocation).
+    Direct(fn(&mut Ctx<'_>, &[&[u8]], &mut Vec<u8>)),
+}
 
 /// Command flags.
 const WRITE: u8 = 1; // changes data
@@ -39,44 +50,52 @@ pub struct Spec {
 }
 
 macro_rules! cmd {
+    ($name:literal, $arity:expr, $flags:expr, direct $handler:path) => {
+        Spec {
+            name: $name,
+            arity: $arity,
+            flags: $flags,
+            handler: Handler::Direct($handler),
+        }
+    };
     ($name:literal, $arity:expr, $flags:expr, $handler:path) => {
         Spec {
             name: $name,
             arity: $arity,
             flags: $flags,
-            handler: $handler,
+            handler: Handler::Frame($handler),
         }
     };
 }
 
 pub static COMMANDS: &[Spec] = &[
     // Strings and counters
-    cmd!("get", 2, 0, strings::get),
-    cmd!("set", -3, WRITE | DENYOOM, strings::set),
+    cmd!("get", 2, 0, direct strings::get),
+    cmd!("set", -3, WRITE | DENYOOM, direct strings::set),
     cmd!("setnx", 3, WRITE | DENYOOM, strings::setnx),
     cmd!("setex", 4, WRITE | DENYOOM, strings::setex),
     cmd!("psetex", 4, WRITE | DENYOOM, strings::psetex),
     cmd!("getset", 3, WRITE | DENYOOM, strings::getset),
     cmd!("getdel", 2, WRITE, strings::getdel),
     cmd!("getex", -2, WRITE, strings::getex),
-    cmd!("mget", -2, 0, strings::mget),
-    cmd!("mset", -3, WRITE | DENYOOM, strings::mset),
+    cmd!("mget", -2, 0, direct strings::mget),
+    cmd!("mset", -3, WRITE | DENYOOM, direct strings::mset),
     cmd!("msetnx", -3, WRITE | DENYOOM, strings::msetnx),
     cmd!("append", 3, WRITE | DENYOOM, strings::append),
     cmd!("strlen", 2, 0, strings::strlen),
     cmd!("getrange", 4, 0, strings::getrange),
     cmd!("substr", 4, 0, strings::getrange),
     cmd!("setrange", 4, WRITE | DENYOOM, strings::setrange),
-    cmd!("incr", 2, WRITE | DENYOOM, strings::incr),
-    cmd!("decr", 2, WRITE | DENYOOM, strings::decr),
-    cmd!("incrby", 3, WRITE | DENYOOM, strings::incrby),
-    cmd!("decrby", 3, WRITE | DENYOOM, strings::decrby),
+    cmd!("incr", 2, WRITE | DENYOOM, direct strings::incr),
+    cmd!("decr", 2, WRITE | DENYOOM, direct strings::decr),
+    cmd!("incrby", 3, WRITE | DENYOOM, direct strings::incrby),
+    cmd!("decrby", 3, WRITE | DENYOOM, direct strings::decrby),
     cmd!("incrbyfloat", 3, WRITE | DENYOOM, strings::incrbyfloat),
     // Keys and TTLs
-    cmd!("del", -2, WRITE, keys::del),
-    cmd!("unlink", -2, WRITE, keys::del),
-    cmd!("exists", -2, 0, keys::exists),
-    cmd!("touch", -2, 0, keys::exists),
+    cmd!("del", -2, WRITE, direct keys::del),
+    cmd!("unlink", -2, WRITE, direct keys::del),
+    cmd!("exists", -2, 0, direct keys::exists),
+    cmd!("touch", -2, 0, direct keys::exists),
     cmd!("type", 2, 0, keys::type_),
     cmd!("rename", 3, WRITE, keys::rename),
     cmd!("renamenx", 3, WRITE, keys::renamenx),
@@ -96,8 +115,8 @@ pub static COMMANDS: &[Spec] = &[
     cmd!("flushdb", -1, WRITE, keys::flush),
     cmd!("flushall", -1, WRITE, keys::flush),
     // Connection and server
-    cmd!("ping", -1, 0, admin::ping),
-    cmd!("echo", 2, 0, admin::echo),
+    cmd!("ping", -1, 0, direct admin::ping),
+    cmd!("echo", 2, 0, direct admin::echo),
     cmd!("select", 2, 0, admin::select),
     cmd!("auth", -2, NOAUTH, admin::auth),
     cmd!("hello", -1, NOAUTH, admin::hello),
@@ -108,9 +127,17 @@ pub static COMMANDS: &[Spec] = &[
     cmd!("time", 1, 0, admin::time),
 ];
 
-fn table() -> &'static HashMap<&'static [u8], &'static Spec> {
-    static TABLE: OnceLock<HashMap<&'static [u8], &'static Spec>> = OnceLock::new();
-    TABLE.get_or_init(|| COMMANDS.iter().map(|s| (s.name.as_bytes(), s)).collect())
+type Table = HashMap<&'static [u8], &'static Spec, KeyHashBuilder>;
+
+/// Commands by lower-case name. Names are fixed at compile time, so the
+/// fast key hash with fixed seeds is safe here.
+fn table() -> &'static Table {
+    static TABLE: OnceLock<Table> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut t = Table::with_hasher(KeyHashBuilder::with_seeds(0x5eed, 0xf00d));
+        t.extend(COMMANDS.iter().map(|s| (s.name.as_bytes(), s)));
+        t
+    })
 }
 
 /// Find a command by name, case-insensitively, without allocating.
@@ -123,25 +150,48 @@ fn lookup(name: &[u8]) -> Option<&'static Spec> {
     table().get(&*lower).copied()
 }
 
-/// Run one command and produce its reply.
-pub fn execute(cx: &mut Ctx<'_>, args: &[Vec<u8>]) -> Frame {
+/// Run one command and append its reply to `out`.
+pub fn execute(cx: &mut Ctx<'_>, args: &[&[u8]], out: &mut Vec<u8>) {
     let Some(name) = args.first() else {
-        return Frame::err("ERR empty command");
+        return reply::error(out, "ERR empty command");
     };
     let Some(spec) = lookup(name) else {
-        return unknown_command(args);
+        return unknown_command(args).encode(out);
     };
     if !cx.sess.authenticated && spec.flags & NOAUTH == 0 {
-        return Frame::err("NOAUTH Authentication required.");
+        return reply::error(out, "NOAUTH Authentication required.");
     }
     let n = i32::try_from(args.len()).unwrap_or(i32::MAX);
     if (spec.arity > 0 && n != spec.arity) || (spec.arity < 0 && n < -spec.arity) {
-        return wrong_args(spec.name);
+        return wrong_args(spec.name).encode(out);
     }
     if spec.flags & DENYOOM != 0 && !make_room(cx) {
-        return Frame::err("OOM command not allowed when used memory > 'maxmemory'.");
+        return reply::error(
+            out,
+            "OOM command not allowed when used memory > 'maxmemory'.",
+        );
     }
-    (spec.handler)(cx, args)
+    match spec.handler {
+        Handler::Frame(f) => f(cx, args).encode(out),
+        Handler::Direct(f) => f(cx, args, out),
+    }
+}
+
+/// Call `f` with the arguments as a slice of byte slices into `buf`, using
+/// a stack array for ordinary commands so nothing is allocated.
+pub fn with_args<R>(buf: &[u8], ranges: &[(usize, usize)], f: impl FnOnce(&[&[u8]]) -> R) -> R {
+    const INLINE: usize = 16;
+    let slice = |&(s, e): &(usize, usize)| buf.get(s..e).unwrap_or_default();
+    if ranges.len() <= INLINE {
+        let mut arr: [&[u8]; INLINE] = [&[]; INLINE];
+        for (slot, r) in arr.iter_mut().zip(ranges) {
+            *slot = slice(r);
+        }
+        f(arr.get(..ranges.len()).unwrap_or_default())
+    } else {
+        let v: Vec<&[u8]> = ranges.iter().map(slice).collect();
+        f(&v)
+    }
 }
 
 /// If over `maxmemory`, evict according to the policy. False if still over.
@@ -154,7 +204,7 @@ fn make_room(cx: &mut Ctx<'_>) -> bool {
     cx.srv.db.evict_to(limit, cx.srv.settings.policy(), seed)
 }
 
-fn unknown_command(args: &[Vec<u8>]) -> Frame {
+fn unknown_command(args: &[&[u8]]) -> Frame {
     let name = args.first().map(|n| shorten(n)).unwrap_or_default();
     let mut msg = format!("ERR unknown command '{name}', with args beginning with: ");
     for a in args.iter().skip(1).take(10) {
@@ -274,9 +324,168 @@ mod tests {
         Server::new(Db::new(), Settings::new(&cfg.settings).unwrap(), cfg.port)
     }
 
+    /// Run `line` many times through the parser and `execute`, the way a
+    /// connection does, and return the allocations of the measured rounds.
+    fn allocations_for(srv: &Server, sess: &mut Session, line: &str) -> u64 {
+        let args: Vec<&str> = line.split(' ').collect();
+        let mut wire = format!("*{}\r\n", args.len());
+        for a in &args {
+            wire.push_str(&format!("${}\r\n{a}\r\n", a.len()));
+        }
+        let wire = wire.into_bytes();
+        let mut parser = ferrite_proto::Parser::new();
+        let mut out = Vec::with_capacity(64 * 1024);
+        let mut round = |out: &mut Vec<u8>| {
+            out.clear();
+            let used = parser.parse_next(&wire).unwrap();
+            assert_eq!(used, wire.len());
+            with_args(&wire, parser.ranges(), |a| {
+                execute(
+                    &mut Ctx {
+                        srv,
+                        sess: &mut *sess,
+                    },
+                    a,
+                    out,
+                )
+            });
+        };
+        // Warm up: create the key, size the buffers, build the lookup table.
+        for _ in 0..10 {
+            round(&mut out);
+        }
+        let before = crate::alloc_count::allocations();
+        for _ in 0..1000 {
+            round(&mut out);
+        }
+        crate::alloc_count::allocations() - before
+    }
+
+    /// Not a test of behaviour: prints nanoseconds per command for the
+    /// in-process path (parse + execute + encode), with no sockets. Run with
+    /// `cargo test --release -p ferrite-server hot_path_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "micro-benchmark"]
+    fn hot_path_cost() {
+        let srv = server();
+        let mut sess = srv.new_session(SocketAddr::from(([127, 0, 0, 1], 1)));
+        let keys: usize = std::env::var("KEYS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(100_000);
+        for (name, make) in [
+            (
+                "SET",
+                (|k| format!("*3\r\n$3\r\nSET\r\n$16\r\nkey:{k:012}\r\n$3\r\nxxx\r\n"))
+                    as fn(usize) -> String,
+            ),
+            ("GET", |k| {
+                format!("*2\r\n$3\r\nGET\r\n$16\r\nkey:{k:012}\r\n")
+            }),
+            ("INCR", |k| {
+                format!("*2\r\n$4\r\nINCR\r\n$16\r\nctr:{k:012}\r\n")
+            }),
+        ] {
+            let mut wire = Vec::new();
+            for k in 0..keys {
+                wire.extend_from_slice(make(k.wrapping_mul(7919) % keys).as_bytes());
+            }
+            let mut parser = ferrite_proto::Parser::new();
+            let mut out = Vec::with_capacity(1 << 20);
+            let mut best = f64::MAX;
+            for _ in 0..20 {
+                let start = std::time::Instant::now();
+                let mut pos = 0;
+                while pos < wire.len() {
+                    let pending = &wire[pos..];
+                    let used = parser.parse_next(pending).unwrap();
+                    with_args(pending, parser.ranges(), |a| {
+                        execute(
+                            &mut Ctx {
+                                srv: &srv,
+                                sess: &mut sess,
+                            },
+                            a,
+                            &mut out,
+                        )
+                    });
+                    pos += used;
+                    if out.len() > 60_000 {
+                        out.clear();
+                    }
+                }
+                best = best.min(start.elapsed().as_nanos() as f64 / keys as f64);
+            }
+            let mut parse_only = f64::MAX;
+            for _ in 0..20 {
+                let start = std::time::Instant::now();
+                let mut pos = 0;
+                while pos < wire.len() {
+                    pos += parser.parse_next(&wire[pos..]).unwrap();
+                }
+                parse_only = parse_only.min(start.elapsed().as_nanos() as f64 / keys as f64);
+            }
+            println!("{name}: {best:.0} ns per command, of which parsing {parse_only:.0}");
+        }
+    }
+
+    #[test]
+    fn hot_commands_do_not_allocate() {
+        let srv = server();
+        let mut sess = srv.new_session(SocketAddr::from(([127, 0, 0, 1], 1)));
+        for line in [
+            "SET user:1 hello-world",
+            "GET user:1",
+            "GET missing",
+            "INCR counter",
+            "INCRBY counter 5",
+            "DECR counter",
+            "EXISTS user:1 counter",
+            "MGET user:1 counter missing",
+            "MSET user:1 a counter 7 user:2 bb",
+            "PING",
+        ] {
+            assert_eq!(allocations_for(&srv, &mut sess, line), 0, "{line}");
+        }
+    }
+
     pub(crate) fn run(srv: &Server, sess: &mut Session, line: &str) -> Frame {
-        let args: Vec<Vec<u8>> = line.split(' ').map(|s| s.as_bytes().to_vec()).collect();
-        execute(&mut Ctx { srv, sess }, &args)
+        let args: Vec<&[u8]> = line.split(' ').map(str::as_bytes).collect();
+        let mut out = Vec::new();
+        execute(&mut Ctx { srv, sess }, &args, &mut out);
+        let (frame, used) = decode(&out);
+        assert_eq!(used, out.len(), "exactly one reply expected");
+        frame
+    }
+
+    /// Decode one RESP2 reply (test helper).
+    pub(crate) fn decode(b: &[u8]) -> (Frame, usize) {
+        let line_end = b.windows(2).position(|w| w == b"\r\n").unwrap();
+        let line = std::str::from_utf8(&b[1..line_end]).unwrap();
+        let next = line_end + 2;
+        match b[0] {
+            b'+' => (Frame::Simple(line.into()), next),
+            b'-' => (Frame::Error(line.into()), next),
+            b':' => (Frame::Integer(line.parse().unwrap()), next),
+            b'$' if line == "-1" => (Frame::Null, next),
+            b'$' => {
+                let n: usize = line.parse().unwrap();
+                (Frame::Bulk(b[next..next + n].to_vec()), next + n + 2)
+            }
+            b'*' if line == "-1" => (Frame::NullArray, next),
+            b'*' => {
+                let n: usize = line.parse().unwrap();
+                let mut pos = next;
+                let mut items = Vec::new();
+                for _ in 0..n {
+                    let (f, used) = decode(&b[pos..]);
+                    items.push(f);
+                    pos += used;
+                }
+                (Frame::Array(items), pos)
+            }
+            other => panic!("bad reply byte {other}"),
+        }
     }
 
     fn session(srv: &Server) -> Session {
