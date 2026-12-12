@@ -7,6 +7,12 @@ use std::net::TcpStream;
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::time::Duration;
 
+/// Core loops per test server: `FERRITE_TEST_THREADS`, default 2. CI also
+/// runs the suite with 1 and 4.
+fn threads() -> String {
+    std::env::var("FERRITE_TEST_THREADS").unwrap_or_else(|_| "2".into())
+}
+
 /// A running server that is killed when the test ends.
 struct Server {
     child: Child,
@@ -25,7 +31,14 @@ impl Server {
         // the address it got. Picking a port here and passing it on would race
         // with other tests starting servers in parallel.
         let mut child = Command::new(env!("CARGO_BIN_EXE_ferrite"))
-            .args(["--bind", "127.0.0.1", "--port", "0"])
+            .args([
+                "--bind",
+                "127.0.0.1",
+                "--port",
+                "0",
+                "--threads",
+                &threads(),
+            ])
             .args(extra)
             .stdout(Stdio::piped())
             .spawn()
@@ -189,4 +202,65 @@ fn large_pipelined_replies_are_streamed() {
         total += n;
     }
     assert_eq!(total, expected);
+}
+
+#[test]
+fn many_clients_on_all_cores_see_one_keyspace() {
+    let server = Server::start();
+    let clients = 16;
+    let rounds = 250;
+    std::thread::scope(|s| {
+        for c in 0..clients {
+            let server = &server;
+            s.spawn(move || {
+                let mut conn = server.connect();
+                for i in 0..rounds {
+                    let key = format!("c{c}:{i}");
+                    let set = format!("*3\r\n$3\r\nSET\r\n${}\r\n{key}\r\n$1\r\nv\r\n", key.len());
+                    roundtrip(&mut conn, set.as_bytes(), b"+OK\r\n");
+                    conn.write_all(b"*2\r\n$4\r\nINCR\r\n$7\r\ncounter\r\n")
+                        .unwrap();
+                    // An integer reply: ':' digits CRLF. Read up to the LF.
+                    let mut byte = [0u8; 1];
+                    loop {
+                        conn.read_exact(&mut byte).unwrap();
+                        if byte[0] == b'\n' {
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    let mut conn = server.connect();
+    let total = (clients * rounds).to_string();
+    let expected = format!("${}\r\n{total}\r\n", total.len());
+    roundtrip(
+        &mut conn,
+        b"*2\r\n$3\r\nGET\r\n$7\r\ncounter\r\n",
+        expected.as_bytes(),
+    );
+    let keys = (clients * rounds + 1).to_string();
+    roundtrip(
+        &mut conn,
+        b"*1\r\n$6\r\nDBSIZE\r\n",
+        format!(":{keys}\r\n").as_bytes(),
+    );
+}
+
+#[test]
+fn a_command_split_across_many_writes_is_served() {
+    let server = Server::start();
+    let mut conn = server.connect();
+    conn.set_nodelay(true).unwrap();
+    let cmd = b"*3\r\n$3\r\nSET\r\n$3\r\nkey\r\n$5\r\nhello\r\n";
+    for b in cmd.chunks(3) {
+        conn.write_all(b).unwrap();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    roundtrip(
+        &mut conn,
+        b"*2\r\n$3\r\nGET\r\n$3\r\nkey\r\n",
+        b"+OK\r\n$5\r\nhello\r\n",
+    );
 }
