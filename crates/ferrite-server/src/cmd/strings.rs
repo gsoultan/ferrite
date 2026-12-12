@@ -1,6 +1,6 @@
 //! String and counter commands.
 
-use ferrite_proto::{Frame, MAX_BULK_LEN};
+use ferrite_proto::{Frame, MAX_BULK_LEN, reply};
 use ferrite_store::ShardGuard;
 
 use super::{
@@ -28,11 +28,14 @@ fn store(g: &mut ShardGuard<'_>, key: &[u8], value: Vec<u8>, when: Option<Deadli
     }
 }
 
-pub fn get(cx: &mut Ctx<'_>, a: &[Vec<u8>]) -> Frame {
-    let [_, key] = a else { return syntax_error() };
+pub fn get(cx: &mut Ctx<'_>, a: &[&[u8]], out: &mut Vec<u8>) {
+    let [_, key] = a else {
+        return syntax_error().encode(out);
+    };
+    // Copy the value straight from the store into the output buffer.
     match cx.srv.db.lock(key).get(key) {
-        Some(e) => Frame::Bulk(e.value().to_vec()),
-        None => Frame::Null,
+        Some(e) => reply::bulk(out, e.value()),
+        None => reply::null(out),
     }
 }
 
@@ -50,7 +53,17 @@ enum Ttl {
 }
 
 /// SET key value [NX | XX] [GET] [EX s | PX ms | EXAT ts | PXAT ms | KEEPTTL]
-pub fn set(cx: &mut Ctx<'_>, a: &[Vec<u8>]) -> Frame {
+pub fn set(cx: &mut Ctx<'_>, a: &[&[u8]], out: &mut Vec<u8>) {
+    // Plain `SET key value` is the hot path: no options, no allocation when
+    // overwriting an existing key.
+    if let [_, key, value] = a {
+        cx.srv.db.lock(key).put(key, value, None);
+        return reply::ok(out);
+    }
+    set_with_options(cx, a).encode(out);
+}
+
+fn set_with_options(cx: &mut Ctx<'_>, a: &[&[u8]]) -> Frame {
     let [_, key, value, opts @ ..] = a else {
         return syntax_error();
     };
@@ -105,7 +118,7 @@ pub fn set(cx: &mut Ctx<'_>, a: &[Vec<u8>]) -> Frame {
             Ttl::Keep => old.as_ref().and_then(|e| e.expires_at()).map(Deadline::At),
             _ => when,
         };
-        store(&mut g, key, value.clone(), when);
+        store(&mut g, key, value.to_vec(), when);
     }
     match (want_old, allowed) {
         (true, _) => old.map_or(Frame::Null, |e| Frame::Bulk(e.value().to_vec())),
@@ -128,7 +141,7 @@ fn ttl_unit(opt: &[u8]) -> Option<TimeUnit> {
     }
 }
 
-pub fn setnx(cx: &mut Ctx<'_>, a: &[Vec<u8>]) -> Frame {
+pub fn setnx(cx: &mut Ctx<'_>, a: &[&[u8]]) -> Frame {
     let [_, key, value] = a else {
         return syntax_error();
     };
@@ -136,11 +149,11 @@ pub fn setnx(cx: &mut Ctx<'_>, a: &[Vec<u8>]) -> Frame {
     if g.contains(key) {
         return Frame::Integer(0);
     }
-    g.insert(key.clone(), value.clone(), None);
+    g.insert(key.to_vec(), value.to_vec(), None);
     Frame::Integer(1)
 }
 
-fn setex_with(cx: &mut Ctx<'_>, a: &[Vec<u8>], unit: TimeUnit, name: &str) -> Frame {
+fn setex_with(cx: &mut Ctx<'_>, a: &[&[u8]], unit: TimeUnit, name: &str) -> Frame {
     let [_, key, amount, value] = a else {
         return syntax_error();
     };
@@ -154,34 +167,38 @@ fn setex_with(cx: &mut Ctx<'_>, a: &[Vec<u8>], unit: TimeUnit, name: &str) -> Fr
     let Some(when) = deadline(g.now(), unit, n) else {
         return invalid_expire(name);
     };
-    store(&mut g, key, value.clone(), Some(when));
+    store(&mut g, key, value.to_vec(), Some(when));
     Frame::ok()
 }
 
-pub fn setex(cx: &mut Ctx<'_>, a: &[Vec<u8>]) -> Frame {
+pub fn setex(cx: &mut Ctx<'_>, a: &[&[u8]]) -> Frame {
     setex_with(cx, a, TimeUnit::RelSeconds, "setex")
 }
 
-pub fn psetex(cx: &mut Ctx<'_>, a: &[Vec<u8>]) -> Frame {
+pub fn psetex(cx: &mut Ctx<'_>, a: &[&[u8]]) -> Frame {
     setex_with(cx, a, TimeUnit::RelMillis, "psetex")
 }
 
-pub fn getset(cx: &mut Ctx<'_>, a: &[Vec<u8>]) -> Frame {
+pub fn getset(cx: &mut Ctx<'_>, a: &[&[u8]]) -> Frame {
     let [_, key, value] = a else {
         return syntax_error();
     };
-    let old = cx.srv.db.lock(key).insert(key.clone(), value.clone(), None);
+    let old = cx
+        .srv
+        .db
+        .lock(key)
+        .insert(key.to_vec(), value.to_vec(), None);
     old.map_or(Frame::Null, |e| Frame::Bulk(e.value().to_vec()))
 }
 
-pub fn getdel(cx: &mut Ctx<'_>, a: &[Vec<u8>]) -> Frame {
+pub fn getdel(cx: &mut Ctx<'_>, a: &[&[u8]]) -> Frame {
     let [_, key] = a else { return syntax_error() };
     let old = cx.srv.db.lock(key).remove(key);
     old.map_or(Frame::Null, |e| Frame::Bulk(e.value().to_vec()))
 }
 
 /// GETEX key [EX s | PX ms | EXAT ts | PXAT ms | PERSIST]
-pub fn getex(cx: &mut Ctx<'_>, a: &[Vec<u8>]) -> Frame {
+pub fn getex(cx: &mut Ctx<'_>, a: &[&[u8]]) -> Frame {
     let [_, key, opts @ ..] = a else {
         return syntax_error();
     };
@@ -229,20 +246,19 @@ pub fn getex(cx: &mut Ctx<'_>, a: &[Vec<u8>]) -> Frame {
     Frame::Bulk(value)
 }
 
-pub fn mget(cx: &mut Ctx<'_>, a: &[Vec<u8>]) -> Frame {
+pub fn mget(cx: &mut Ctx<'_>, a: &[&[u8]], out: &mut Vec<u8>) {
     let keys = a.get(1..).unwrap_or_default();
-    Frame::Array(
-        keys.iter()
-            .map(|k| match cx.srv.db.lock(k).get(k) {
-                Some(e) => Frame::Bulk(e.value().to_vec()),
-                None => Frame::Null,
-            })
-            .collect(),
-    )
+    reply::array_len(out, keys.len());
+    for k in keys {
+        match cx.srv.db.lock(k).get(k) {
+            Some(e) => reply::bulk(out, e.value()),
+            None => reply::null(out),
+        }
+    }
 }
 
 /// Key/value pairs after the command name, or `None` if the count is odd.
-fn pairs(a: &[Vec<u8>]) -> Option<Vec<(&Vec<u8>, &Vec<u8>)>> {
+fn pairs<'a>(a: &[&'a [u8]]) -> Option<Vec<(&'a [u8], &'a [u8])>> {
     let rest = a.get(1..).unwrap_or_default();
     if rest.is_empty() || rest.len() % 2 != 0 {
         return None;
@@ -251,41 +267,25 @@ fn pairs(a: &[Vec<u8>]) -> Option<Vec<(&Vec<u8>, &Vec<u8>)>> {
         rest.as_chunks::<2>()
             .0
             .iter()
-            .map(|[k, v]| (k, v))
+            .map(|&[k, v]| (k, v))
             .collect(),
     )
 }
 
-pub fn mset(cx: &mut Ctx<'_>, a: &[Vec<u8>]) -> Frame {
-    let Some(kv) = pairs(a) else {
-        return super::wrong_args("mset");
-    };
-    // Copy everything before locking, so the locks are held only for the
-    // inserts themselves.
-    let owned: Vec<(Vec<u8>, Vec<u8>)> = kv
-        .iter()
-        .map(|(k, v)| ((*k).clone(), (*v).clone()))
-        .collect();
-    let mut replaced = Vec::with_capacity(owned.len());
-    {
-        // Lock every involved shard first, so the whole MSET is atomic.
-        let mut m = cx.srv.db.lock_many(owned.iter().map(|(k, _)| k.as_slice()));
-        for (k, v) in owned {
-            if let Some(g) = m.shard(&k) {
-                replaced.push(g.insert(k, v, None));
-            }
-        }
+pub fn mset(cx: &mut Ctx<'_>, a: &[&[u8]], out: &mut Vec<u8>) {
+    let kv = a.get(1..).unwrap_or_default();
+    if kv.is_empty() || kv.len() % 2 != 0 {
+        return super::wrong_args("mset").encode(out);
     }
-    // Old values are freed here, after the locks are released.
-    drop(replaced);
-    Frame::ok()
+    cx.srv.db.put_many(kv);
+    reply::ok(out);
 }
 
-pub fn msetnx(cx: &mut Ctx<'_>, a: &[Vec<u8>]) -> Frame {
+pub fn msetnx(cx: &mut Ctx<'_>, a: &[&[u8]]) -> Frame {
     let Some(kv) = pairs(a) else {
         return super::wrong_args("msetnx");
     };
-    let mut m = cx.srv.db.lock_many(kv.iter().map(|(k, _)| k.as_slice()));
+    let mut m = cx.srv.db.lock_many(kv.iter().map(|(k, _)| *k));
     let any_exists = kv
         .iter()
         .any(|(k, _)| m.shard(k).is_some_and(|g| g.contains(k)));
@@ -294,13 +294,13 @@ pub fn msetnx(cx: &mut Ctx<'_>, a: &[Vec<u8>]) -> Frame {
     }
     for (k, v) in kv {
         if let Some(g) = m.shard(k) {
-            g.insert(k.clone(), v.clone(), None);
+            g.insert(k.to_vec(), v.to_vec(), None);
         }
     }
     Frame::Integer(1)
 }
 
-pub fn append(cx: &mut Ctx<'_>, a: &[Vec<u8>]) -> Frame {
+pub fn append(cx: &mut Ctx<'_>, a: &[&[u8]]) -> Frame {
     let [_, key, data] = a else {
         return syntax_error();
     };
@@ -316,20 +316,20 @@ pub fn append(cx: &mut Ctx<'_>, a: &[Vec<u8>]) -> Frame {
     let len = match len {
         Some(len) => len,
         None => {
-            g.insert(key.clone(), data.clone(), None);
+            g.insert(key.to_vec(), data.to_vec(), None);
             data.len()
         }
     };
     Frame::Integer(i64::try_from(len).unwrap_or(i64::MAX))
 }
 
-pub fn strlen(cx: &mut Ctx<'_>, a: &[Vec<u8>]) -> Frame {
+pub fn strlen(cx: &mut Ctx<'_>, a: &[&[u8]]) -> Frame {
     let [_, key] = a else { return syntax_error() };
     let len = cx.srv.db.lock(key).get(key).map_or(0, |e| e.value().len());
     Frame::Integer(i64::try_from(len).unwrap_or(i64::MAX))
 }
 
-pub fn getrange(cx: &mut Ctx<'_>, a: &[Vec<u8>]) -> Frame {
+pub fn getrange(cx: &mut Ctx<'_>, a: &[&[u8]]) -> Frame {
     let [_, key, start, end] = a else {
         return syntax_error();
     };
@@ -357,7 +357,7 @@ pub fn getrange(cx: &mut Ctx<'_>, a: &[Vec<u8>]) -> Frame {
     Frame::Bulk(v.get(s..=e).unwrap_or_default().to_vec())
 }
 
-pub fn setrange(cx: &mut Ctx<'_>, a: &[Vec<u8>]) -> Frame {
+pub fn setrange(cx: &mut Ctx<'_>, a: &[&[u8]]) -> Frame {
     let [_, key, offset, data] = a else {
         return syntax_error();
     };
@@ -392,7 +392,7 @@ pub fn setrange(cx: &mut Ctx<'_>, a: &[Vec<u8>]) -> Frame {
         None => {
             let mut v = Vec::new();
             let len = write(&mut v);
-            g.insert(key.clone(), v, None);
+            g.insert(key.to_vec(), v, None);
             len
         }
     };
@@ -400,57 +400,68 @@ pub fn setrange(cx: &mut Ctx<'_>, a: &[Vec<u8>]) -> Frame {
 }
 
 /// Add `delta` to the integer at `key`, creating it as 0 if missing.
-fn incr_by(cx: &mut Ctx<'_>, key: &[u8], delta: i64) -> Frame {
+/// The new number is written into the existing value buffer, so a counter
+/// that is already stored is updated without allocating.
+fn incr_by(cx: &mut Ctx<'_>, key: &[u8], delta: i64, out: &mut Vec<u8>) {
     let mut g = cx.srv.db.lock(key);
     let current = match g.get(key) {
         None => 0,
         Some(e) => match parse_i64(e.value()) {
             Some(n) => n,
-            None => return not_integer(),
+            None => return not_integer().encode(out),
         },
     };
     let Some(next) = current.checked_add(delta) else {
-        return Frame::err("ERR increment or decrement would overflow");
+        return reply::error(out, "ERR increment or decrement would overflow");
     };
-    let text = next.to_string().into_bytes();
-    if g.update(key, |v| *v = text.clone()).is_none() {
-        g.insert(key.to_vec(), text, None);
+    // Format the number once, at the end of the reply buffer, and store
+    // that text: no scratch allocation.
+    let start = out.len();
+    reply::push_i64(out, next);
+    let digits = out.get(start..).unwrap_or_default();
+    if !g.set_value(key, digits) {
+        g.put(key, digits, None);
     }
-    Frame::Integer(next)
+    out.truncate(start);
+    reply::int(out, next);
 }
 
-pub fn incr(cx: &mut Ctx<'_>, a: &[Vec<u8>]) -> Frame {
-    let [_, key] = a else { return syntax_error() };
-    incr_by(cx, key, 1)
+pub fn incr(cx: &mut Ctx<'_>, a: &[&[u8]], out: &mut Vec<u8>) {
+    match a {
+        [_, key] => incr_by(cx, key, 1, out),
+        _ => syntax_error().encode(out),
+    }
 }
 
-pub fn decr(cx: &mut Ctx<'_>, a: &[Vec<u8>]) -> Frame {
-    let [_, key] = a else { return syntax_error() };
-    incr_by(cx, key, -1)
+pub fn decr(cx: &mut Ctx<'_>, a: &[&[u8]], out: &mut Vec<u8>) {
+    match a {
+        [_, key] => incr_by(cx, key, -1, out),
+        _ => syntax_error().encode(out),
+    }
 }
 
-pub fn incrby(cx: &mut Ctx<'_>, a: &[Vec<u8>]) -> Frame {
+pub fn incrby(cx: &mut Ctx<'_>, a: &[&[u8]], out: &mut Vec<u8>) {
     let [_, key, delta] = a else {
-        return syntax_error();
+        return syntax_error().encode(out);
     };
     match parse_i64(delta) {
-        Some(d) => incr_by(cx, key, d),
-        None => not_integer(),
+        Some(d) => incr_by(cx, key, d, out),
+        None => not_integer().encode(out),
     }
 }
 
-pub fn decrby(cx: &mut Ctx<'_>, a: &[Vec<u8>]) -> Frame {
+pub fn decrby(cx: &mut Ctx<'_>, a: &[&[u8]], out: &mut Vec<u8>) {
     let [_, key, delta] = a else {
-        return syntax_error();
+        return syntax_error().encode(out);
     };
     match parse_i64(delta).map(i64::checked_neg) {
-        Some(Some(d)) => incr_by(cx, key, d),
-        Some(None) => Frame::err("ERR decrement would overflow"),
-        None => not_integer(),
+        Some(Some(d)) => incr_by(cx, key, d, out),
+        Some(None) => reply::error(out, "ERR decrement would overflow"),
+        None => not_integer().encode(out),
     }
 }
 
-pub fn incrbyfloat(cx: &mut Ctx<'_>, a: &[Vec<u8>]) -> Frame {
+pub fn incrbyfloat(cx: &mut Ctx<'_>, a: &[&[u8]]) -> Frame {
     let [_, key, delta] = a else {
         return syntax_error();
     };
