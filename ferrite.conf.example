@@ -5,8 +5,12 @@
 bind 127.0.0.1
 port 6380
 
-# Worker threads. Defaults to the number of CPUs.
+# Worker threads, one event loop each. Defaults to the number of CPUs.
 # threads 4
+
+# Socket I/O: auto (io_uring where the Linux kernel allows it, otherwise
+# epoll or kqueue), uring, or poll.
+# io auto
 
 # Require clients to AUTH with this password.
 # requirepass change-me
@@ -20,7 +24,7 @@ maxclients 10000
 # Memory limit for keys and values (0 = no limit). Units: kb, mb, gb.
 # maxmemory 2gb
 
-# What to do at the limit: noeviction (refuse writes), allkeys-random,
-# volatile-ttl. allkeys-lru/lfu and volatile-lru/lfu/random are accepted
-# too, but behave like allkeys-random / volatile-ttl in this version.
+# What to do at the limit: noeviction (refuse writes), or evict from all
+# keys (allkeys-lru, allkeys-lfu, allkeys-random) or from keys with a TTL
+# (volatile-lru, volatile-lfu, volatile-random, volatile-ttl).
 maxmemory-policy noeviction
