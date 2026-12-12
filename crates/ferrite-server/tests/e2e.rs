@@ -264,3 +264,33 @@ fn a_command_split_across_many_writes_is_served() {
         b"+OK\r\n$5\r\nhello\r\n",
     );
 }
+
+#[test]
+fn a_pipeline_larger_than_the_read_buffer_is_served_in_order() {
+    // 3 MB of commands in one stream: many reads fill the shared buffer and
+    // commands straddle its end, so their tails move to the connection.
+    let server = Server::start();
+    let mut conn = server.connect();
+    let value = vec![b'v'; 1000];
+    let count = 3000;
+    let mut batch = Vec::new();
+    for i in 0..count {
+        let key = format!("big:{i:05}");
+        batch.extend_from_slice(format!("*3\r\n$3\r\nSET\r\n$9\r\n{key}\r\n$1000\r\n").as_bytes());
+        batch.extend_from_slice(&value);
+        batch.extend_from_slice(b"\r\n");
+    }
+    let mut writer = conn.try_clone().unwrap();
+    let sender = std::thread::spawn(move || writer.write_all(&batch).unwrap());
+    let mut replies = vec![0u8; count * 5];
+    conn.read_exact(&mut replies).unwrap();
+    sender.join().unwrap();
+    assert!(replies.chunks(5).all(|r| r == b"+OK\r\n"));
+    let mut expected = b"$1000\r\n".to_vec();
+    expected.extend_from_slice(&value);
+    expected.extend_from_slice(b"\r\n");
+    for key in ["big:00000", "big:01234", "big:02999"] {
+        let get = format!("*2\r\n$3\r\nGET\r\n$9\r\n{key}\r\n");
+        roundtrip(&mut conn, get.as_bytes(), &expected);
+    }
+}

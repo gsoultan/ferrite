@@ -312,26 +312,77 @@ fn parse_inline(buf: &[u8], ranges: &mut Vec<(usize, usize)>) -> Result<usize, P
 /// Returns the number and the position just after the CRLF.
 fn read_int_line(buf: &[u8], start: usize) -> Result<(i64, usize), ParseError> {
     let rest = buf.get(start..).ok_or(ParseError::Incomplete)?;
-    // A length line is at most 20 digits plus CRLF; never scan further.
-    let window = rest.get(..rest.len().min(34)).unwrap_or(rest);
-    let cr = match window.windows(2).position(|w| w == b"\r\n") {
-        Some(i) => i,
-        None if rest.len() > 32 => {
-            return Err(ParseError::Invalid("length line too long".into()));
-        }
+    let (negative, digits_from) = match rest.first() {
+        Some(b'-') => (true, 1),
+        Some(_) => (false, 0),
         None => return Err(ParseError::Incomplete),
     };
-    let n = window
-        .get(..cr)
-        .and_then(|d| std::str::from_utf8(d).ok())
-        .and_then(|s| s.parse::<i64>().ok())
-        .ok_or_else(|| ParseError::Invalid("invalid length".into()))?;
-    Ok((n, start + cr + 2))
+    let mut n: i64 = 0;
+    let mut i = digits_from;
+    // A length line is at most 20 digits plus CRLF; never scan further.
+    while i < 32 {
+        match rest.get(i) {
+            Some(d @ b'0'..=b'9') => {
+                // Build the negative value so i64::MIN parses too.
+                n = n
+                    .checked_mul(10)
+                    .and_then(|n| n.checked_sub(i64::from(d - b'0')))
+                    .ok_or_else(|| ParseError::Invalid("invalid length".into()))?;
+                i += 1;
+            }
+            Some(b'\r') if i > digits_from => {
+                return match rest.get(i + 1) {
+                    Some(b'\n') => {
+                        let n = if negative { Some(n) } else { n.checked_neg() };
+                        let n = n.ok_or_else(|| ParseError::Invalid("invalid length".into()))?;
+                        Ok((n, start + i + 2))
+                    }
+                    Some(_) => Err(ParseError::Invalid("invalid length".into())),
+                    None => Err(ParseError::Incomplete),
+                };
+            }
+            Some(_) => return Err(ParseError::Invalid("invalid length".into())),
+            None => return Err(ParseError::Incomplete),
+        }
+    }
+    Err(ParseError::Invalid("length line too long".into()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn length_lines_parse_exactly() {
+        assert_eq!(read_int_line(b"0\r\n", 0), Ok((0, 3)));
+        assert_eq!(read_int_line(b"xx1024\r\nrest", 2), Ok((1024, 8)));
+        assert_eq!(read_int_line(b"-1\r\n", 0), Ok((-1, 4)));
+        assert_eq!(
+            read_int_line(b"9223372036854775807\r\n", 0),
+            Ok((i64::MAX, 21))
+        );
+        assert_eq!(
+            read_int_line(b"-9223372036854775808\r\n", 0),
+            Ok((i64::MIN, 22))
+        );
+        for cut in [&b""[..], b"-", b"12", b"12\r"] {
+            assert_eq!(read_int_line(cut, 0), Err(ParseError::Incomplete));
+        }
+        for bad in [
+            &b"9223372036854775808\r\n"[..],
+            b"\r\n",
+            b"-\r\n",
+            b"+5\r\n",
+            b"1a\r\n",
+            b"12\rX",
+            b"000000000000000000000000000000000001\r\n",
+        ] {
+            assert!(
+                matches!(read_int_line(bad, 0), Err(ParseError::Invalid(_))),
+                "{bad:?}"
+            );
+        }
+    }
 
     #[test]
     fn parses_array_command() {
