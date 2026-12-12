@@ -90,6 +90,8 @@ impl Core {
     fn run(mut self, id: usize) {
         let mut events = Events::with_capacity(1024);
         let mut ready: Vec<ferrite_io::Event> = Vec::with_capacity(1024);
+        // One read buffer for every connection on this core.
+        let mut scratch = vec![0u8; crate::conn::SHARED_READ_BUFFER];
         loop {
             if let Err(e) = self.poller.wait(&mut events, None) {
                 eprintln!("core {id}: poll failed: {e}");
@@ -108,7 +110,20 @@ impl Core {
                 let Some(Some(conn)) = self.conns.get_mut(ev.token) else {
                     continue;
                 };
-                if conn.on_ready(&self.srv, ev.readable, ev.writable) == Status::Close {
+                if conn.on_ready(&self.srv, &mut scratch, ev.readable, ev.writable) == Status::Close
+                {
+                    self.close(ev.token);
+                }
+            }
+            // All commands of this wake-up have run; now send the replies.
+            for ev in &ready {
+                if ev.token == WAKER {
+                    continue;
+                }
+                let Some(Some(conn)) = self.conns.get_mut(ev.token) else {
+                    continue;
+                };
+                if conn.finish_wake() == Status::Close {
                     self.close(ev.token);
                 }
             }

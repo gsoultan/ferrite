@@ -25,6 +25,8 @@ pub use small::SmallBytes;
 /// log2 of [`SHARDS`].
 const SHARD_BITS: u32 = 10;
 const SHARDS: usize = 1 << SHARD_BITS;
+/// Where the shard index sits in a key's hash; see `Db::shard_index`.
+const SHARD_SHIFT: u32 = 32;
 
 /// Memory per entry before any heap blocks: the table slot (key, value and
 /// deadline, 80 bytes) plus control byte and the table's spare capacity.
@@ -427,7 +429,11 @@ impl Db {
 
     fn shard_index(&self, key: &[u8]) -> usize {
         // High bits pick the shard; the map inside uses the low bits.
-        (self.hasher.hash_bytes(key) >> (64 - SHARD_BITS)) as usize
+        // Take bits from the middle of the hash. The shard's map uses the
+        // low bits to pick a bucket and the top seven as the tag it checks
+        // before comparing keys; reusing either here would make every key
+        // in a shard share them, and lookups would compare many wrong keys.
+        ((self.hasher.hash_bytes(key) >> SHARD_SHIFT) as usize) & (SHARDS - 1)
     }
 
     fn lock_index(&self, idx: usize, now: Instant) -> ShardGuard<'_> {
@@ -670,12 +676,32 @@ impl Db {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
     use std::time::Duration;
 
     fn set(db: &Db, k: &[u8], v: &[u8], ttl: Option<Duration>) {
         let mut g = db.lock(k);
         let exp = ttl.map(|d| g.now() + d);
         g.insert(k.to_vec(), v.to_vec(), exp);
+    }
+
+    #[test]
+    fn keys_of_one_shard_still_differ_in_the_bits_the_map_uses() {
+        // The map inside a shard tells keys apart by the top seven hash
+        // bits (its tag) and the low bits (its bucket). If the shard index
+        // were cut from either, every key of a shard would share them.
+        let db = Db::new();
+        let (mut tags, mut buckets) = (HashSet::new(), HashSet::new());
+        for i in 0..200_000u32 {
+            let key = format!("key:{i}");
+            if db.shard_index(key.as_bytes()) == 0 {
+                let h = db.hasher.hash_bytes(key.as_bytes());
+                tags.insert(h >> 57);
+                buckets.insert(h & 0xff);
+            }
+        }
+        assert!(tags.len() > 64, "only {} tags", tags.len());
+        assert!(buckets.len() > 64, "only {} buckets", buckets.len());
     }
 
     fn get(db: &Db, k: &[u8]) -> Option<Vec<u8>> {
