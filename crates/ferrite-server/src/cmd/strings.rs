@@ -274,26 +274,13 @@ fn pairs<'a>(a: &[&'a [u8]]) -> Option<Vec<(&'a [u8], &'a [u8])>> {
     )
 }
 
-pub fn mset(cx: &mut Ctx<'_>, a: &[&[u8]]) -> Frame {
-    let Some(kv) = pairs(a) else {
-        return super::wrong_args("mset");
-    };
-    // Copy everything before locking, so the locks are held only for the
-    // inserts themselves.
-    let owned: Vec<(Vec<u8>, Vec<u8>)> = kv.iter().map(|(k, v)| (k.to_vec(), v.to_vec())).collect();
-    let mut replaced = Vec::with_capacity(owned.len());
-    {
-        // Lock every involved shard first, so the whole MSET is atomic.
-        let mut m = cx.srv.db.lock_many(owned.iter().map(|(k, _)| k.as_slice()));
-        for (k, v) in owned {
-            if let Some(g) = m.shard(&k) {
-                replaced.push(g.insert(k, v, None));
-            }
-        }
+pub fn mset(cx: &mut Ctx<'_>, a: &[&[u8]], out: &mut Vec<u8>) {
+    let kv = a.get(1..).unwrap_or_default();
+    if kv.is_empty() || kv.len() % 2 != 0 {
+        return super::wrong_args("mset").encode(out);
     }
-    // Old values are freed here, after the locks are released.
-    drop(replaced);
-    Frame::ok()
+    cx.srv.db.put_many(kv);
+    reply::ok(out);
 }
 
 pub fn msetnx(cx: &mut Ctx<'_>, a: &[&[u8]]) -> Frame {
