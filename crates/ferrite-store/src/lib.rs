@@ -411,6 +411,59 @@ impl Db {
         MultiGuard { guards, db: self }
     }
 
+    /// Store copies of `kv` (key, value, key, value, ...) atomically, with no
+    /// TTL: every shard involved is locked, in index order, before the first
+    /// write. Existing keys reuse their buffers, and up to 32 pairs need no
+    /// scratch allocation, so MSET over keys that exist allocates nothing.
+    /// A trailing unpaired element is ignored.
+    pub fn put_many(&self, kv: &[&[u8]]) {
+        const INLINE: usize = 32;
+        let (pairs, _) = kv.as_chunks::<2>();
+        let n = pairs.len();
+        if n > INLINE {
+            let mut m = self.lock_many(pairs.iter().map(|[k, _]| *k));
+            for [k, v] in pairs {
+                if let Some(g) = m.shard(k) {
+                    g.put(k, v, None);
+                }
+            }
+            return;
+        }
+        // Shard of each pair, hashed once.
+        let mut idx = [0usize; INLINE];
+        for (slot, [k, _]) in idx.iter_mut().zip(pairs) {
+            *slot = self.shard_index(k);
+        }
+        // Distinct shards in ascending order: the lock order that rules out
+        // deadlock between concurrent multi-key writes.
+        let mut order = idx;
+        let order = order.get_mut(..n).unwrap_or_default();
+        order.sort_unstable();
+        let mut distinct = 0;
+        for i in 0..order.len() {
+            let x = order.get(i).copied().unwrap_or(0);
+            if distinct == 0 || order.get(distinct - 1) != Some(&x) {
+                if let Some(slot) = order.get_mut(distinct) {
+                    *slot = x;
+                }
+                distinct += 1;
+            }
+        }
+        let order = order.get(..distinct).unwrap_or_default();
+        let now = Instant::now();
+        let mut guards: [Option<ShardGuard<'_>>; INLINE] = std::array::from_fn(|_| None);
+        for (g, &i) in guards.iter_mut().zip(order) {
+            *g = Some(self.lock_index(i, now));
+        }
+        for ([k, v], i) in pairs.iter().zip(idx) {
+            if let Ok(p) = order.binary_search(&i)
+                && let Some(Some(g)) = guards.get_mut(p)
+            {
+                g.put(k, v, None);
+            }
+        }
+    }
+
     /// Run `f` on every shard in turn.
     fn for_each_shard(&self, mut f: impl FnMut(&mut ShardGuard<'_>)) {
         for i in 0..SHARDS {
@@ -692,5 +745,47 @@ mod tests {
         }
         drop(m);
         assert_eq!(db.len(), 200);
+    }
+
+    #[test]
+    fn put_many_writes_all_pairs_and_last_duplicate_wins() {
+        let db = Db::new();
+        db.put_many(&[b"a", b"1", b"b", b"2", b"a", b"3"]);
+        assert_eq!(
+            db.lock(b"a").get(b"a").map(|e| e.value().to_vec()),
+            Some(b"3".to_vec())
+        );
+        assert_eq!(
+            db.lock(b"b").get(b"b").map(|e| e.value().to_vec()),
+            Some(b"2".to_vec())
+        );
+
+        // More pairs than fit on the stack take the general path.
+        let keys: Vec<Vec<u8>> = (0..100).map(|i| format!("k{i}").into_bytes()).collect();
+        let mut kv: Vec<&[u8]> = Vec::new();
+        for k in &keys {
+            kv.push(k);
+            kv.push(b"v");
+        }
+        db.put_many(&kv);
+        assert_eq!(db.len(), 102);
+    }
+
+    #[test]
+    fn put_many_clears_an_old_ttl() {
+        let db = Db::new();
+        {
+            let mut g = db.lock(b"t");
+            let t = g.now() + std::time::Duration::from_secs(100);
+            g.insert(b"t".to_vec(), b"x".to_vec(), Some(t));
+        }
+        assert_eq!(db.volatile_len(), 1);
+        db.put_many(&[b"t", b"y"]);
+        assert_eq!(db.volatile_len(), 0);
+        assert!(
+            db.lock(b"t")
+                .get(b"t")
+                .is_some_and(|e| e.expires_at().is_none())
+        );
     }
 }

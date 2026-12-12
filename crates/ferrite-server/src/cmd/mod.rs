@@ -78,7 +78,7 @@ pub static COMMANDS: &[Spec] = &[
     cmd!("getdel", 2, WRITE, strings::getdel),
     cmd!("getex", -2, WRITE, strings::getex),
     cmd!("mget", -2, 0, direct strings::mget),
-    cmd!("mset", -3, WRITE | DENYOOM, strings::mset),
+    cmd!("mset", -3, WRITE | DENYOOM, direct strings::mset),
     cmd!("msetnx", -3, WRITE | DENYOOM, strings::msetnx),
     cmd!("append", 3, WRITE | DENYOOM, strings::append),
     cmd!("strlen", 2, 0, strings::strlen),
@@ -365,6 +365,7 @@ mod tests {
             "DECR counter",
             "EXISTS user:1 counter",
             "MGET user:1 counter missing",
+            "MSET user:1 a counter 7 user:2 bb",
             "PING",
         ] {
             assert_eq!(allocations_for(&srv, &mut sess, line), 0, "{line}");
