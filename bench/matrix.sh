@@ -21,6 +21,7 @@
 #   KEYSPACE  random key range (default 100000)
 #   SMALL_KEYS keys stored for the memory-per-key test (default 1000000; 0 skips it)
 #   ONLY      space-separated subset of: ferrite redis valkey dragonfly
+#   FERRITE_IO  ferrite's socket I/O: auto (default), uring or poll
 #   DRAGONFLY_ARGS extra Dragonfly flags, e.g. --force_epoll where io_uring is missing
 #   OUT       results file (default bench/results-<engine>.md)
 #
@@ -38,6 +39,7 @@ CLIENT_THREADS=${CLIENT_THREADS:-2}
 KEYSPACE=${KEYSPACE:-100000}
 SMALL_KEYS=${SMALL_KEYS:-1000000}
 ONLY=${ONLY:-ferrite redis valkey dragonfly}
+FERRITE_IO=${FERRITE_IO:-auto}
 OUT=${OUT:-bench/results-$ENGINE.md}
 PORT=16379
 HOST=127.0.0.1
@@ -92,7 +94,8 @@ start_server() {
   stop_server
   case $name in
     ferrite)
-      "$ENGINE" run "${run_flags[@]}" ferrite:bench --port "$PORT" --threads "$THREADS" --protected-mode no ;;
+      "$ENGINE" run "${run_flags[@]}" ferrite:bench --port "$PORT" --threads "$THREADS" --io "$FERRITE_IO" \
+        --protected-mode no ;;
     redis)
       "$ENGINE" run "${run_flags[@]}" "$REDIS_IMAGE" redis-server --port "$PORT" \
         --save '' --appendonly no --protected-mode no --io-threads "$THREADS" ;;
@@ -228,7 +231,7 @@ done
 {
   echo "# Benchmark: $(date -u +%Y-%m-%dT%H:%MZ), engine $ENGINE"
   echo
-  echo "Threads $THREADS, CPUs $CPUS, $CLIENTS clients on $CLIENT_THREADS client threads, $REQUESTS requests, keyspace $KEYSPACE."
+  echo "Threads $THREADS, CPUs $CPUS, $CLIENTS clients on $CLIENT_THREADS client threads, $REQUESTS requests, keyspace $KEYSPACE, ferrite I/O $FERRITE_IO."
   echo "Host: $(uname -sm), $( (sysctl -n machdep.cpu.brand_string 2>/dev/null || grep -m1 'model name' /proc/cpuinfo | cut -d: -f2) | xargs)"
   echo
   echo "Requests per second (higher is better). P1 = no pipelining, P16 = 16 commands per round trip."

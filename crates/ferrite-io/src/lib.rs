@@ -4,7 +4,8 @@
 //! **kqueue** on macOS and the BSDs. Sockets are registered
 //! edge-triggered for both reading and writing: the poller reports a
 //! socket again only after new data arrives or send space frees up. The
-//! io_uring backend (plan milestone M3) will sit behind the same API.
+//! [`uring`] (Linux) is the completion-based alternative: it submits the
+//! receives and sends of a whole wake-up in one system call.
 //!
 //! [`signals`] lets a thread wait for SIGINT or SIGTERM without a signal
 //! handler.
@@ -41,6 +42,8 @@ mod kqueue;
 use kqueue as backend;
 
 pub mod signals;
+#[cfg(target_os = "linux")]
+pub mod uring;
 
 use std::io;
 use std::os::fd::RawFd;

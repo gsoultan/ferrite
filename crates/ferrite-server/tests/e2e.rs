@@ -13,6 +13,12 @@ fn threads() -> String {
     std::env::var("FERRITE_TEST_THREADS").unwrap_or_else(|_| "2".into())
 }
 
+/// Socket I/O of the test servers: `FERRITE_TEST_IO` (auto, uring or
+/// poll), default auto. CI runs the suite with each.
+fn io() -> String {
+    std::env::var("FERRITE_TEST_IO").unwrap_or_else(|_| "auto".into())
+}
+
 /// A running server that is killed when the test ends.
 struct Server {
     child: Child,
@@ -38,6 +44,8 @@ impl Server {
                 "0",
                 "--threads",
                 &threads(),
+                "--io",
+                &io(),
             ])
             .args(extra)
             .stdout(Stdio::piped())
@@ -330,4 +338,82 @@ fn commands_after_quit_in_a_pipeline_do_not_run() {
         b"*2\r\n$3\r\nGET\r\n$1\r\na\r\n",
         b"$1\r\n1\r\n",
     );
+}
+
+#[test]
+fn a_client_that_never_reads_replies_is_pushed_back() {
+    // The client sends GETs of a 1 MB value and reads nothing. The server
+    // must stop taking its input (so TCP pushes back) instead of buffering
+    // replies or requests without limit.
+    let server = Server::start();
+    let mut conn = server.connect();
+    let value = vec![b'x'; 1 << 20];
+    let mut set = format!("*3\r\n$3\r\nSET\r\n$1\r\nv\r\n${}\r\n", value.len()).into_bytes();
+    set.extend_from_slice(&value);
+    set.extend_from_slice(b"\r\n");
+    roundtrip(&mut conn, &set, b"+OK\r\n");
+    conn.set_write_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let chunk = b"GET v\r\n".repeat(1024);
+    let mut written = 0usize;
+    let limit = 256 << 20;
+    let blocked = loop {
+        match conn.write(&chunk) {
+            Ok(n) => written += n,
+            Err(e) => {
+                assert!(
+                    matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ),
+                    "unexpected error {e}"
+                );
+                break true;
+            }
+        }
+        if written > limit {
+            break false;
+        }
+    };
+    assert!(
+        blocked,
+        "the server took {written} bytes without pushing back"
+    );
+    // A fresh client is still served.
+    let mut other = server.connect();
+    roundtrip(&mut other, b"PING\r\n", b"+PONG\r\n");
+}
+
+#[test]
+fn more_clients_than_receive_buffers_are_all_served() {
+    // 300 clients send pipelines at the same moment, more than the
+    // io_uring receive buffers of a core, so some receives find none free
+    // and must be retried.
+    let server = Server::start();
+    let mut conns: Vec<TcpStream> = (0..300).map(|_| server.connect()).collect();
+    for round in 0..5 {
+        for (i, c) in conns.iter_mut().enumerate() {
+            let mut batch = Vec::new();
+            for j in 0..20 {
+                let key = format!("k{i}:{j}");
+                let val = format!("{round}");
+                batch.extend_from_slice(
+                    format!(
+                        "*3\r\n$3\r\nSET\r\n${}\r\n{key}\r\n${}\r\n{val}\r\n",
+                        key.len(),
+                        val.len()
+                    )
+                    .as_bytes(),
+                );
+            }
+            c.write_all(&batch).unwrap();
+        }
+        for c in &mut conns {
+            let mut replies = vec![0u8; 20 * 5];
+            c.read_exact(&mut replies).unwrap();
+            assert!(replies.chunks(5).all(|r| r == b"+OK\r\n"));
+        }
+    }
+    let mut c = server.connect();
+    roundtrip(&mut c, b"DBSIZE\r\n", b":6000\r\n");
 }

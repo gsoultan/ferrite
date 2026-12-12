@@ -29,6 +29,11 @@ jobs:
       - run: cargo test -p ferrite-server --test e2e
         env:
           FERRITE_TEST_THREADS: "4"
+      # On Linux the default is io_uring where the runner allows it; run the
+      # suite on epoll too, and require io_uring where it exists.
+      - run: cargo test -p ferrite-server --test e2e
+        env:
+          FERRITE_TEST_IO: poll
 
   arm64:
     runs-on: ubuntu-24.04-arm
