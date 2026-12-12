@@ -166,6 +166,15 @@ impl Parser {
         Parser::default()
     }
 
+    /// Forget a half-received command, so the next call starts at the
+    /// beginning of a command again.
+    pub fn reset(&mut self) {
+        self.ranges.clear();
+        self.remaining = 0;
+        self.pos = 0;
+        self.active = false;
+    }
+
     /// True while a multi-bulk command is half received.
     pub fn in_progress(&self) -> bool {
         self.active

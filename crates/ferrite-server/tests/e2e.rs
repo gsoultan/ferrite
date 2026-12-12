@@ -294,3 +294,40 @@ fn a_pipeline_larger_than_the_read_buffer_is_served_in_order() {
         roundtrip(&mut conn, get.as_bytes(), &expected);
     }
 }
+
+#[test]
+fn a_long_pipeline_runs_in_order_across_batches() {
+    // More commands than one batch, all on one key: each must see the
+    // effect of the one before it.
+    let server = Server::start();
+    let mut conn = server.connect();
+    let mut send = Vec::new();
+    let mut expected = Vec::new();
+    for i in 1..=50 {
+        send.extend_from_slice(b"*2\r\n$4\r\nINCR\r\n$3\r\nctr\r\n");
+        expected.extend_from_slice(format!(":{i}\r\n").as_bytes());
+        send.extend_from_slice(b"*2\r\n$3\r\nGET\r\n$3\r\nctr\r\n");
+        let digits = i.to_string();
+        expected.extend_from_slice(format!("${}\r\n{digits}\r\n", digits.len()).as_bytes());
+    }
+    roundtrip(&mut conn, &send, &expected);
+}
+
+#[test]
+fn commands_after_quit_in_a_pipeline_do_not_run() {
+    let server = Server::start();
+    let mut conn = server.connect();
+    conn.write_all(
+        b"*3\r\n$3\r\nSET\r\n$1\r\na\r\n$1\r\n1\r\n*1\r\n$4\r\nQUIT\r\n*3\r\n$3\r\nSET\r\n$1\r\na\r\n$1\r\n2\r\n",
+    )
+    .unwrap();
+    let mut replies = Vec::new();
+    conn.read_to_end(&mut replies).unwrap();
+    assert_eq!(replies, b"+OK\r\n+OK\r\n");
+    let mut other = server.connect();
+    roundtrip(
+        &mut other,
+        b"*2\r\n$3\r\nGET\r\n$1\r\na\r\n",
+        b"$1\r\n1\r\n",
+    );
+}

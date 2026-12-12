@@ -9,18 +9,21 @@
 //! accounting, the expiry heap and the counters in step with the map.
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::BinaryHeap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
+mod arena;
 pub mod clock;
+mod entry;
 pub mod glob;
 pub mod hash;
-pub mod small;
+mod prefetch;
+mod table;
 
+pub use entry::{Entry, EntryRef};
 pub use hash::KeyHashBuilder;
-pub use small::SmallBytes;
 
 /// log2 of [`SHARDS`].
 const SHARD_BITS: u32 = 10;
@@ -28,51 +31,24 @@ const SHARDS: usize = 1 << SHARD_BITS;
 /// Where the shard index sits in a key's hash; see `Db::shard_index`.
 const SHARD_SHIFT: u32 = 32;
 
-/// Memory per entry before any heap blocks: the table slot (key, value and
-/// deadline, 80 bytes) plus control byte and the table's spare capacity.
-const ENTRY_OVERHEAD: usize = 96;
-
-/// A stored value with its optional deadline.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Entry {
-    value: SmallBytes,
-    expires_at: Option<Instant>,
-}
-
-impl Entry {
-    pub fn value(&self) -> &[u8] {
-        self.value.as_slice()
-    }
-
-    pub fn expires_at(&self) -> Option<Instant> {
-        self.expires_at
-    }
-
-    fn is_expired(&self, now: Instant) -> bool {
-        self.expires_at.is_some_and(|t| t <= now)
-    }
-}
-
-/// Heap bytes a byte string of this length uses (short ones are inline).
-fn heap(len: usize) -> usize {
-    if len > small::INLINE_CAP { len } else { 0 }
-}
-
-/// Approximate memory used by one entry, for `used_memory`.
-fn cost(key_len: usize, value_len: usize) -> usize {
-    heap(key_len) + heap(value_len) + ENTRY_OVERHEAD
-}
-
 fn signed(n: usize) -> isize {
     isize::try_from(n).unwrap_or(isize::MAX)
+}
+
+/// Copy `src` to the start of `dst`; does nothing if `dst` is too short.
+fn fill(dst: &mut [u8], src: &[u8]) {
+    if let Some(d) = dst.get_mut(..src.len()) {
+        d.copy_from_slice(src);
+    }
 }
 
 impl ShardData {
     fn empty(hasher: KeyHashBuilder) -> Self {
         ShardData {
-            map: HashMap::with_hasher(hasher),
+            map: table::Table::with_hasher(hasher),
             ttl_heap: BinaryHeap::new(),
             volatile: 0,
+            mem: 0,
             mem_delta: 0,
         }
     }
@@ -80,13 +56,15 @@ impl ShardData {
 
 #[derive(Debug)]
 struct ShardData {
-    map: HashMap<SmallBytes, Entry, KeyHashBuilder>,
-    /// Deadlines of keys with a TTL, soonest first. Entries go stale when a
-    /// key is deleted or its TTL changes; stale ones are skipped on pop and
-    /// the heap is rebuilt when they pile up.
-    ttl_heap: BinaryHeap<Reverse<(Instant, Vec<u8>)>>,
+    map: table::Table,
+    /// Deadlines (clock ticks) of keys with a TTL, soonest first. Entries
+    /// go stale when a key is deleted or its TTL changes; stale ones are
+    /// skipped on pop and the heap is rebuilt when they pile up.
+    ttl_heap: BinaryHeap<Reverse<(u64, Vec<u8>)>>,
     /// Number of keys in `map` that have a TTL.
     volatile: usize,
+    /// Bytes this shard's entries take, as counted in `used_memory`.
+    mem: usize,
     /// Memory change not yet added to the shared counter. Batching it keeps
     /// threads from fighting over one cache line on every write.
     mem_delta: isize,
@@ -123,14 +101,16 @@ pub struct ShardGuard<'a> {
     data: MutexGuard<'a, ShardData>,
     counters: &'a Counters,
     now: Instant,
+    /// `now` in clock ticks, as entries store deadlines.
+    ticks: u64,
 }
 
 impl ShardGuard<'_> {
     /// The live entry for `key`. One table lookup: an expired entry is
     /// reported as missing and left for the next write or the background
     /// sweep to free.
-    pub fn get(&mut self, key: &[u8]) -> Option<&Entry> {
-        let now = self.now;
+    pub fn get(&mut self, key: &[u8]) -> Option<EntryRef<'_>> {
+        let now = self.ticks;
         self.data.map.get(key).filter(|e| !e.is_expired(now))
     }
 
@@ -145,131 +125,162 @@ impl ShardGuard<'_> {
         value: Vec<u8>,
         expires_at: Option<Instant>,
     ) -> Option<Entry> {
-        let added = cost(key.len(), value.len());
-        if let Some(t) = expires_at {
-            self.data.volatile += 1;
-            self.push_deadline(t, key.clone());
-        }
-        let key_len = key.len();
-        let entry = Entry {
-            value: SmallBytes::from_vec(value),
-            expires_at,
-        };
-        let old = self.data.map.insert(SmallBytes::from_vec(key), entry);
-        self.add_mem(signed(added));
-        let old = old?;
-        self.account_removed_len(key_len, &old);
-        if old.is_expired(self.now) {
-            self.counters.expired_keys.fetch_add(1, Ordering::Relaxed);
-            None
-        } else {
-            Some(old)
-        }
+        let old = self.get(&key).map(|e| e.to_owned());
+        self.put(&key, &value, expires_at);
+        old
     }
 
-    /// Store a copy of `value` under `key` with the given deadline, reusing
-    /// the existing key and value buffers when the key is already present.
-    /// Overwriting a key with a value no longer than its old one allocates
-    /// nothing.
+    /// Store a copy of `value` under `key` with the given deadline. An
+    /// existing entry is rewritten in place when the new one fits its
+    /// storage, so overwriting a key allocates nothing.
     pub fn put(&mut self, key: &[u8], value: &[u8], expires_at: Option<Instant>) {
-        let now = self.now;
-        if let Some(e) = self.data.map.get_mut(key) {
-            if e.is_expired(now) {
+        let ttl = expires_at.map_or(0, clock::to_ticks);
+        let now = self.ticks;
+        let map = &mut self.data.map;
+        let (delta, old_ttl) = if let Some((pos, e)) = map.lookup(key) {
+            let (old_ttl, expired) = (e.ttl(), e.is_expired(now));
+            if expired {
                 self.counters.expired_keys.fetch_add(1, Ordering::Relaxed);
             }
-            let before = signed(e.value.heap_len());
-            e.value.set(value);
-            let after = signed(e.value.heap_len());
-            let had_ttl = e.expires_at.is_some();
-            e.expires_at = expires_at;
-            match (had_ttl, expires_at) {
-                (false, Some(_)) => self.data.volatile += 1,
-                (true, None) => self.data.volatile = self.data.volatile.saturating_sub(1),
-                _ => {}
+            let mut delta = 0;
+            if let Some((d, dst)) = map.reshape(pos, value.len(), ttl) {
+                fill(dst, value);
+                delta = d;
             }
-            self.add_mem(after - before);
-            if let Some(t) = expires_at {
-                self.push_deadline(t, key.to_vec());
-            }
-            return;
-        }
-        // New key: build the slot straight from the slices, so short keys
-        // and values never touch the heap.
-        if let Some(t) = expires_at {
-            self.data.volatile += 1;
-            self.push_deadline(t, key.to_vec());
-        }
-        let entry = Entry {
-            value: SmallBytes::from_slice(value),
-            expires_at,
+            (delta, old_ttl)
+        } else {
+            let Some(pos) = map.insert_new(key, value, ttl) else {
+                return;
+            };
+            (signed(map.footprint(pos)), 0)
         };
-        self.data.map.insert(SmallBytes::from_slice(key), entry);
-        self.add_mem(signed(cost(key.len(), value.len())));
+        self.adjust_volatile(old_ttl, ttl);
+        self.add_mem(delta);
+        if ttl != 0 {
+            self.push_deadline(ttl, key.to_vec());
+        }
     }
 
     /// Remove `key`. Returns the entry if it was live.
     pub fn remove(&mut self, key: &[u8]) -> Option<Entry> {
-        let e = self.data.map.remove(key)?;
-        self.account_removed(key, &e);
-        if e.is_expired(self.now) {
+        let (pos, e) = self.data.map.lookup(key)?;
+        let owned = (!e.is_expired(self.ticks)).then(|| e.to_owned());
+        self.remove_at(pos);
+        owned
+    }
+
+    /// Remove `key`. Returns true if it was live. Allocates nothing.
+    pub fn delete(&mut self, key: &[u8]) -> bool {
+        let Some(pos) = self.data.map.find(key) else {
+            return false;
+        };
+        let live = self
+            .data
+            .map
+            .entry(pos)
+            .is_some_and(|e| !e.is_expired(self.ticks));
+        self.remove_at(pos);
+        live
+    }
+
+    fn remove_at(&mut self, pos: table::Pos) {
+        let (ttl, expired) = self
+            .data
+            .map
+            .entry(pos)
+            .map_or((0, false), |e| (e.ttl(), e.is_expired(self.ticks)));
+        if expired {
             self.counters.expired_keys.fetch_add(1, Ordering::Relaxed);
-            None
-        } else {
-            Some(e)
         }
+        let size = self.data.map.footprint(pos);
+        self.adjust_volatile(ttl, 0);
+        self.add_mem(-signed(size));
+        self.data.map.remove_at(pos);
+    }
+
+    /// The position of a live `key`, deleting it first if it has expired.
+    fn live(&mut self, key: &[u8]) -> Option<(table::Pos, usize, u64)> {
+        let (pos, e) = self.data.map.lookup(key)?;
+        if e.is_expired(self.ticks) {
+            self.remove_at(pos);
+            return None;
+        }
+        Some((pos, e.value().len(), e.ttl()))
+    }
+
+    /// Give a live entry a value of `len` bytes (keeping the start of the
+    /// old one) and the deadline `ttl`, and return the value to fill.
+    fn reshape(
+        &mut self,
+        pos: table::Pos,
+        len: usize,
+        old_ttl: u64,
+        ttl: u64,
+    ) -> Option<&mut [u8]> {
+        let (delta, _) = self.data.map.reshape(pos, len, ttl)?;
+        self.adjust_volatile(old_ttl, ttl);
+        self.add_mem(delta);
+        if ttl != 0 && ttl != old_ttl {
+            let key = self
+                .data
+                .map
+                .key(pos)
+                .map(<[u8]>::to_vec)
+                .unwrap_or_default();
+            self.push_deadline(ttl, key);
+        }
+        self.data.map.value_mut(pos)
     }
 
     /// Change the deadline of a live key. Returns false if the key is missing.
     pub fn set_expiry(&mut self, key: &[u8], expires_at: Option<Instant>) -> bool {
-        self.drop_if_expired(key);
-        let Some(e) = self.data.map.get_mut(key) else {
+        let Some((pos, len, old_ttl)) = self.live(key) else {
             return false;
         };
-        let had = e.expires_at.is_some();
-        e.expires_at = expires_at;
-        match (had, expires_at) {
-            (false, Some(_)) => self.data.volatile += 1,
-            (true, None) => self.data.volatile = self.data.volatile.saturating_sub(1),
-            _ => {}
+        let ttl = expires_at.map_or(0, clock::to_ticks);
+        if ttl == old_ttl {
+            // Same deadline: still refresh the heap entry, as a new
+            // deadline would.
+            if ttl != 0 {
+                self.push_deadline(ttl, key.to_vec());
+            }
+            return true;
         }
-        if let Some(t) = expires_at {
-            self.push_deadline(t, key.to_vec());
-        }
+        self.reshape(pos, len, old_ttl, ttl);
         true
     }
 
-    /// Change a live value in place (APPEND, SETRANGE, INCR). The TTL is kept.
-    /// Returns `None` if the key is missing.
-    pub fn update<R>(&mut self, key: &[u8], f: impl FnOnce(&mut Vec<u8>) -> R) -> Option<R> {
-        let now = self.now;
-        let e = self.data.map.get_mut(key)?;
-        if e.is_expired(now) {
-            self.remove(key);
-            return None;
-        }
-        let before = signed(e.value.heap_len());
-        let r = e.value.with_vec(f);
-        let after = signed(e.value.heap_len());
-        self.add_mem(after - before);
-        Some(r)
+    /// Append to a live value (APPEND), keeping its TTL. Returns the new
+    /// length, or `None` if the key is missing.
+    pub fn append(&mut self, key: &[u8], data: &[u8]) -> Option<usize> {
+        let (pos, len, ttl) = self.live(key)?;
+        let new_len = len.checked_add(data.len())?;
+        let v = self.reshape(pos, new_len, ttl, ttl)?;
+        fill(v.get_mut(len..).unwrap_or_default(), data);
+        Some(new_len)
+    }
+
+    /// Overwrite part of a live value (SETRANGE), zero-padding it if it is
+    /// shorter than `offset`. Keeps the TTL. Returns the new length, or
+    /// `None` if the key is missing.
+    pub fn set_range(&mut self, key: &[u8], offset: usize, data: &[u8]) -> Option<usize> {
+        let (pos, len, ttl) = self.live(key)?;
+        let new_len = len.max(offset.checked_add(data.len())?);
+        let v = self.reshape(pos, new_len, ttl, ttl)?;
+        fill(v.get_mut(offset..).unwrap_or_default(), data);
+        Some(new_len)
     }
 
     /// Replace a live key's value with a copy of `value`, keeping its TTL.
     /// Returns false if the key is missing. Does not allocate when the new
-    /// value is short or fits the old buffer.
+    /// value fits the entry's storage.
     pub fn set_value(&mut self, key: &[u8], value: &[u8]) -> bool {
-        let now = self.now;
-        let Some(e) = self.data.map.get_mut(key) else {
+        let Some((pos, _, ttl)) = self.live(key) else {
             return false;
         };
-        if e.is_expired(now) {
-            self.remove(key);
-            return false;
+        if let Some(v) = self.reshape(pos, value.len(), ttl, ttl) {
+            fill(v, value);
         }
-        let before = signed(e.value.heap_len());
-        e.value.set(value);
-        let after = signed(e.value.heap_len());
-        self.add_mem(after - before);
         true
     }
 
@@ -278,31 +289,19 @@ impl ShardGuard<'_> {
         self.now
     }
 
-    fn drop_if_expired(&mut self, key: &[u8]) {
-        if self
-            .data
-            .map
-            .get(key)
-            .is_some_and(|e| e.is_expired(self.now))
-        {
-            self.remove(key);
-        }
-    }
-
-    fn account_removed(&mut self, key: &[u8], e: &Entry) {
-        self.account_removed_len(key.len(), e);
-    }
-
-    fn account_removed_len(&mut self, key_len: usize, e: &Entry) {
-        self.add_mem(-signed(cost(key_len, e.value.len())));
-        if e.expires_at.is_some() {
-            self.data.volatile = self.data.volatile.saturating_sub(1);
+    fn adjust_volatile(&mut self, old_ttl: u64, ttl: u64) {
+        match (old_ttl != 0, ttl != 0) {
+            (false, true) => self.data.volatile += 1,
+            (true, false) => self.data.volatile = self.data.volatile.saturating_sub(1),
+            _ => {}
         }
     }
 
     fn add_mem(&mut self, delta: isize) {
-        self.data.mem_delta += delta;
-        if self.data.mem_delta.abs() >= MEM_FLUSH_BYTES {
+        let data = &mut *self.data;
+        data.mem = data.mem.saturating_add_signed(delta);
+        data.mem_delta += delta;
+        if data.mem_delta.abs() >= MEM_FLUSH_BYTES {
             self.flush_mem();
         }
     }
@@ -321,7 +320,7 @@ impl ShardGuard<'_> {
         }
     }
 
-    fn push_deadline(&mut self, t: Instant, key: Vec<u8>) {
+    fn push_deadline(&mut self, t: u64, key: Vec<u8>) {
         let data = &mut *self.data;
         data.ttl_heap.push(Reverse((t, key)));
         // Stale heap entries come from TTLs that were changed or keys that
@@ -331,7 +330,8 @@ impl ShardGuard<'_> {
             data.ttl_heap = data
                 .map
                 .iter()
-                .filter_map(|(k, e)| e.expires_at.map(|t| Reverse((t, k.as_slice().to_vec()))))
+                .filter(|(_, e, _)| e.ttl() != 0)
+                .map(|(k, e, _)| Reverse((e.ttl(), k.to_vec())))
                 .collect();
         }
     }
@@ -341,7 +341,8 @@ impl ShardGuard<'_> {
         let mut removed = 0;
         let mut work = 0;
         while work < budget {
-            let due = matches!(self.data.ttl_heap.peek(), Some(Reverse((t, _))) if *t <= self.now);
+            let due =
+                matches!(self.data.ttl_heap.peek(), Some(Reverse((t, _))) if *t <= self.ticks);
             if !due {
                 break;
             }
@@ -350,8 +351,10 @@ impl ShardGuard<'_> {
                 break;
             };
             // Only delete if the key still has exactly this deadline.
-            if self.data.map.get(key.as_slice()).and_then(|e| e.expires_at) == Some(t) {
-                self.remove(&key);
+            if let Some(pos) = self.data.map.find(&key)
+                && self.data.map.entry(pos).map(|e| e.ttl()) == Some(t)
+            {
+                self.remove_at(pos);
                 removed += 1;
             }
         }
@@ -361,11 +364,11 @@ impl ShardGuard<'_> {
     /// Delete the key with the soonest deadline (eviction policy volatile-ttl).
     fn evict_soonest(&mut self) -> bool {
         while let Some(Reverse((t, key))) = self.data.ttl_heap.pop() {
-            if self.data.map.get(key.as_slice()).and_then(|e| e.expires_at) == Some(t) {
-                if let Some(e) = self.data.map.remove(key.as_slice()) {
-                    self.account_removed(&key, &e);
-                    self.flush_mem();
-                }
+            if let Some(pos) = self.data.map.find(&key)
+                && self.data.map.entry(pos).map(|e| e.ttl()) == Some(t)
+            {
+                self.remove_at(pos);
+                self.flush_mem();
                 return true;
             }
         }
@@ -374,13 +377,11 @@ impl ShardGuard<'_> {
 
     /// Delete some key (eviction policy allkeys-random).
     fn evict_any(&mut self) -> bool {
-        let Some(key) = self.data.map.keys().next().cloned() else {
+        let Some(pos) = self.data.map.iter().next().map(|(_, _, p)| p) else {
             return false;
         };
-        if let Some(e) = self.data.map.remove(key.as_slice()) {
-            self.account_removed(key.as_slice(), &e);
-            self.flush_mem();
-        }
+        self.remove_at(pos);
+        self.flush_mem();
         true
     }
 }
@@ -436,7 +437,7 @@ impl Db {
         ((self.hasher.hash_bytes(key) >> SHARD_SHIFT) as usize) & (SHARDS - 1)
     }
 
-    fn lock_index(&self, idx: usize, now: Instant) -> ShardGuard<'_> {
+    fn lock_index(&self, idx: usize, now: (Instant, u64)) -> ShardGuard<'_> {
         // `idx % SHARDS` is always in bounds: `shards` has exactly SHARDS
         // entries and SHARDS is a non-zero constant.
         let m = &self.shards[idx % SHARDS];
@@ -446,13 +447,49 @@ impl Db {
         ShardGuard {
             data,
             counters: &self.counters,
-            now,
+            now: now.0,
+            ticks: now.1,
+        }
+    }
+
+    /// Lock the shard that owns `key`.
+    /// Start loading the memory a command on `key` will read, without
+    /// waiting for it. Called for every command of a pipelined batch before
+    /// the first one runs, so their cache misses overlap. Skips the hint if
+    /// the shard is busy.
+    #[inline]
+    pub fn prefetch(&self, key: &[u8]) {
+        let hash = self.hasher.hash_bytes(key);
+        self.with_shard_if_free(hash, |t| t.prefetch(hash));
+    }
+
+    /// Start loading what commands on `keys` will read, in two passes:
+    /// the first loads each key's table group, the second reads those
+    /// groups to load the entries they point to. The misses within each
+    /// pass overlap. Up to 16 keys; more are ignored.
+    pub fn prefetch_batch(&self, keys: &[&[u8]]) {
+        let mut hashes = [0u64; 16];
+        let n = keys.len().min(hashes.len());
+        for (h, key) in hashes.iter_mut().zip(keys) {
+            *h = self.hasher.hash_bytes(key);
+            self.with_shard_if_free(*h, |t| t.prefetch(*h));
+        }
+        for &h in hashes.get(..n).unwrap_or_default() {
+            self.with_shard_if_free(h, |t| t.prefetch_entry(h));
+        }
+    }
+
+    #[inline]
+    fn with_shard_if_free(&self, hash: u64, f: impl FnOnce(&table::Table)) {
+        let idx = ((hash >> SHARD_SHIFT) as usize) & (SHARDS - 1);
+        if let Some(Ok(shard)) = self.shards.get(idx).map(Mutex::try_lock) {
+            f(&shard.map);
         }
     }
 
     /// Lock the shard that owns `key`.
     pub fn lock(&self, key: &[u8]) -> ShardGuard<'_> {
-        self.lock_index(self.shard_index(key), clock::now())
+        self.lock_index(self.shard_index(key), clock::now_and_ticks())
     }
 
     /// Lock every shard that owns one of `keys`, in index order.
@@ -460,7 +497,7 @@ impl Db {
         let mut idx: Vec<usize> = keys.into_iter().map(|k| self.shard_index(k)).collect();
         idx.sort_unstable();
         idx.dedup();
-        let now = clock::now();
+        let now = clock::now_and_ticks();
         let guards = idx
             .into_iter()
             .map(|i| (i, self.lock_index(i, now)))
@@ -507,7 +544,7 @@ impl Db {
             }
         }
         let order = order.get(..distinct).unwrap_or_default();
-        let now = clock::now();
+        let now = clock::now_and_ticks();
         let mut guards: [Option<ShardGuard<'_>>; INLINE] = std::array::from_fn(|_| None);
         for (g, &i) in guards.iter_mut().zip(order) {
             *g = Some(self.lock_index(i, now));
@@ -524,7 +561,7 @@ impl Db {
     /// Run `f` on every shard in turn.
     fn for_each_shard(&self, mut f: impl FnMut(&mut ShardGuard<'_>)) {
         for i in 0..SHARDS {
-            f(&mut self.lock_index(i, clock::now()));
+            f(&mut self.lock_index(i, clock::now_and_ticks()));
         }
     }
 
@@ -551,14 +588,8 @@ impl Db {
             g.flush_mem();
             let fresh = ShardData::empty(*g.data.map.hasher());
             let old = std::mem::replace(&mut *g.data, fresh);
-            let freed: usize = old
-                .map
-                .iter()
-                .map(|(k, e)| cost(k.len(), e.value.len()))
-                .sum();
-            g.counters.used_memory.fetch_sub(freed, Ordering::Relaxed);
-            // Free the old map after releasing nothing else; dropping a big
-            // map is the slow part, and it happens here, outside other shards.
+            g.counters.used_memory.fetch_sub(old.mem, Ordering::Relaxed);
+            // Free the old entries here, outside other shards' locks.
             drop(old);
         });
     }
@@ -575,13 +606,13 @@ impl Db {
     pub fn keys(&self, pattern: &[u8]) -> Vec<Vec<u8>> {
         let mut out = Vec::new();
         self.for_each_shard(|g| {
-            let now = g.now;
+            let now = g.ticks;
             out.extend(
                 g.data
                     .map
                     .iter()
-                    .filter(|(k, e)| !e.is_expired(now) && glob::matches(pattern, k.as_slice()))
-                    .map(|(k, _)| k.as_slice().to_vec()),
+                    .filter(|(k, e, _)| !e.is_expired(now) && glob::matches(pattern, k))
+                    .map(|(k, _, _)| k.to_vec()),
             );
         });
         out
@@ -594,16 +625,14 @@ impl Db {
         let Some(idx) = usize::try_from(cursor).ok().filter(|&i| i < SHARDS) else {
             return (0, Vec::new());
         };
-        let g = self.lock_index(idx, clock::now());
-        let now = g.now;
+        let g = self.lock_index(idx, clock::now_and_ticks());
+        let now = g.ticks;
         let keys = g
             .data
             .map
             .iter()
-            .filter(|(k, e)| {
-                !e.is_expired(now) && pattern.is_none_or(|p| glob::matches(p, k.as_slice()))
-            })
-            .map(|(k, _)| k.as_slice().to_vec())
+            .filter(|(k, e, _)| !e.is_expired(now) && pattern.is_none_or(|p| glob::matches(p, k)))
+            .map(|(k, _, _)| k.to_vec())
             .collect();
         let next = if idx + 1 >= SHARDS { 0 } else { idx as u64 + 1 };
         (next, keys)
@@ -613,11 +642,11 @@ impl Db {
     pub fn random_key(&self, seed: u64) -> Option<Vec<u8>> {
         let start = (seed as usize) % SHARDS;
         for step in 0..SHARDS {
-            let g = self.lock_index((start + step) % SHARDS, clock::now());
-            let now = g.now;
-            let live = g.data.map.iter().find(|(_, e)| !e.is_expired(now));
-            if let Some((k, _)) = live {
-                return Some(k.as_slice().to_vec());
+            let g = self.lock_index((start + step) % SHARDS, clock::now_and_ticks());
+            let now = g.ticks;
+            let live = g.data.map.iter().find(|(_, e, _)| !e.is_expired(now));
+            if let Some((k, _, _)) = live {
+                return Some(k.to_vec());
             }
         }
         None
@@ -655,7 +684,7 @@ impl Db {
             if empty_in_a_row >= SHARDS {
                 return false;
             }
-            let mut g = self.lock_index(idx, clock::now());
+            let mut g = self.lock_index(idx, clock::now_and_ticks());
             let freed = match policy {
                 EvictionPolicy::VolatileTtl => g.evict_soonest(),
                 _ => g.evict_any(),
@@ -754,25 +783,46 @@ mod tests {
         }
         let g = db.lock(b"session");
         assert!(g.data.ttl_heap.len() <= 2 * g.data.volatile + 1025);
+        drop(g);
+        // Setting the same deadline again changes nothing.
+        let mut g = db.lock(b"session");
+        let t = g.get(b"session").unwrap().expires_at();
+        assert!(g.set_expiry(b"session", t));
+        assert_eq!(g.get(b"session").unwrap().expires_at(), t);
     }
 
     #[test]
-    fn update_keeps_ttl_and_memory_accounting() {
+    fn append_and_set_range_keep_ttl_and_memory_accounting() {
         let db = Db::new();
         set(&db, b"k", b"ab", Some(Duration::from_secs(60)));
         let before = db.used_memory_exact();
-        let len = db.lock(b"k").update(b"k", |v| {
-            v.extend_from_slice(b"cd");
-            v.len()
-        });
-        assert_eq!(len, Some(4));
-        // Still inline: no heap bytes, so memory use is unchanged.
+        assert_eq!(db.lock(b"k").append(b"k", b"cd"), Some(4));
+        // Still fits the same chunk, so memory use is unchanged.
         assert_eq!(db.used_memory_exact(), before);
-        // Growing past the inline size moves the value to the heap.
-        db.lock(b"k")
-            .update(b"k", |v| v.extend_from_slice(&[b'x'; 96]));
-        assert_eq!(db.used_memory_exact(), before + 100);
-        assert!(db.lock(b"k").get(b"k").unwrap().expires_at().is_some());
+        // Growing well past it moves the entry to a bigger home.
+        assert_eq!(db.lock(b"k").append(b"k", &[b'x'; 96]), Some(100));
+        assert!(db.used_memory_exact() >= before + 96);
+        assert_eq!(db.lock(b"k").set_range(b"k", 102, b"yz"), Some(104));
+        let mut g = db.lock(b"k");
+        let e = g.get(b"k").unwrap();
+        assert!(e.expires_at().is_some());
+        assert_eq!(&e.value()[..4], b"abcd");
+        assert_eq!(&e.value()[100..], b"\0\0yz");
+        assert_eq!(g.append(b"missing", b"x"), None);
+        drop(g);
+        db.lock(b"k").delete(b"k");
+        assert_eq!(db.used_memory_exact(), 0);
+    }
+
+    #[test]
+    fn small_keys_take_little_memory() {
+        let db = Db::new();
+        for i in 0..100_000u32 {
+            let k = format!("key:{i:012}");
+            set(&db, k.as_bytes(), b"xxx", None);
+        }
+        // 22 packed bytes go in a 24-byte chunk, plus the table share.
+        assert_eq!(db.used_memory_exact(), 100_000 * (24 + table::SLOT_SHARE));
     }
 
     #[test]

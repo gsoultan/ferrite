@@ -18,12 +18,12 @@ fn bulk_array(items: Vec<Vec<u8>>) -> Frame {
 pub fn del(cx: &mut Ctx<'_>, a: &[&[u8]], out: &mut Vec<u8>) {
     let removed = match a {
         // One key: lock just its shard, no bookkeeping.
-        [_, key] => usize::from(cx.srv.db.lock(key).remove(key).is_some()),
+        [_, key] => usize::from(cx.srv.db.lock(key).delete(key)),
         _ => {
             let keys = a.get(1..).unwrap_or_default();
             let mut m = cx.srv.db.lock_many(keys.iter().copied());
             keys.iter()
-                .filter(|k| m.shard(k).is_some_and(|g| g.remove(k).is_some()))
+                .filter(|k| m.shard(k).is_some_and(|g| g.delete(k)))
                 .count()
         }
     };

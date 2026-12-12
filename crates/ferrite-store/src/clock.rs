@@ -46,3 +46,32 @@ pub fn enable_coarse() {
     tick();
     COARSE.store(true, Ordering::Relaxed);
 }
+
+/// `t` as nanoseconds after this process's clock base, at least 1, so 0
+/// can mean "no deadline" in packed entries. Times before the base map to
+/// 1 (long past); times beyond 584 years saturate.
+pub(crate) fn to_ticks(t: Instant) -> u64 {
+    let nanos = t.saturating_duration_since(base()).as_nanos();
+    u64::try_from(nanos).unwrap_or(u64::MAX).max(1)
+}
+
+/// The instant [`to_ticks`] turned into `ticks`.
+pub(crate) fn from_ticks(ticks: u64) -> Instant {
+    let base = base();
+    base.checked_add(Duration::from_nanos(ticks))
+        .unwrap_or(base + Duration::from_secs(u64::from(u32::MAX)))
+}
+
+/// [`now`] together with its [`to_ticks`] value, without the subtraction
+/// when the coarse clock already holds the ticks.
+#[inline]
+pub(crate) fn now_and_ticks() -> (Instant, u64) {
+    if COARSE.load(Ordering::Relaxed) {
+        let nanos = OFFSET_NANOS.load(Ordering::Relaxed);
+        if let Some(t) = base().checked_add(Duration::from_nanos(nanos)) {
+            return (t, nanos.max(1));
+        }
+    }
+    let t = Instant::now();
+    (t, to_ticks(t))
+}

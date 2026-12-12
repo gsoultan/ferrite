@@ -107,7 +107,7 @@ fn set_with_options(cx: &mut Ctx<'_>, a: &[&[u8]]) -> Frame {
         },
         _ => None,
     };
-    let old = g.get(key).cloned();
+    let old = g.get(key).map(|e| e.to_owned());
     let allowed = match cond {
         Cond::Always => true,
         Cond::Nx => old.is_none(),
@@ -309,11 +309,7 @@ pub fn append(cx: &mut Ctx<'_>, a: &[&[u8]]) -> Frame {
     if current + data.len() > MAX_BULK_LEN {
         return too_large();
     }
-    let len = g.update(key, |v| {
-        v.extend_from_slice(data);
-        v.len()
-    });
-    let len = match len {
+    let len = match g.append(key, data) {
         Some(len) => len,
         None => {
             g.insert(key.to_vec(), data.to_vec(), None);
@@ -378,22 +374,15 @@ pub fn setrange(cx: &mut Ctx<'_>, a: &[&[u8]]) -> Frame {
     else {
         return too_large();
     };
-    let write = |v: &mut Vec<u8>| {
-        if v.len() < end {
-            v.resize(end, 0);
-        }
-        if let Some(dst) = v.get_mut(offset..end) {
-            dst.copy_from_slice(data);
-        }
-        v.len()
-    };
-    let len = match g.update(key, write) {
+    let len = match g.set_range(key, offset, data) {
         Some(len) => len,
         None => {
-            let mut v = Vec::new();
-            let len = write(&mut v);
+            let mut v = vec![0; end];
+            if let Some(dst) = v.get_mut(offset..end) {
+                dst.copy_from_slice(data);
+            }
             g.insert(key.to_vec(), v, None);
-            len
+            end
         }
     };
     Frame::Integer(i64::try_from(len).unwrap_or(i64::MAX))
@@ -481,7 +470,7 @@ pub fn incrbyfloat(cx: &mut Ctx<'_>, a: &[&[u8]]) -> Frame {
         return Frame::err("ERR increment would produce NaN or Infinity");
     }
     let text = format_float(next).into_bytes();
-    if g.update(key, |v| *v = text.clone()).is_none() {
+    if !g.set_value(key, &text) {
         g.insert(key.to_vec(), text.clone(), None);
     }
     Frame::Bulk(text)

@@ -10,6 +10,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use ferrite_io::{Events, Poller};
 use ferrite_proto::Frame;
@@ -75,6 +76,10 @@ pub fn dispatch(cores: &[Handle], turn: usize, socket: TcpStream, peer: SocketAd
     let _ = (&core.wake).write(&[1]);
 }
 
+/// A wake-up that keeps a core busy this long is reported on stderr.
+const SLOW_WAKE: Duration = Duration::from_millis(100);
+const SLOW_WAKE_REPORT_GAP: Duration = Duration::from_secs(1);
+
 struct Core {
     poller: Poller,
     wake_rx: UnixStream,
@@ -90,8 +95,9 @@ impl Core {
     fn run(mut self, id: usize) {
         let mut events = Events::with_capacity(1024);
         let mut ready: Vec<ferrite_io::Event> = Vec::with_capacity(1024);
-        // One read buffer for every connection on this core.
-        let mut scratch = vec![0u8; crate::conn::SHARED_READ_BUFFER];
+        // Buffers shared by every connection on this core.
+        let mut scratch = crate::conn::Scratch::new();
+        let mut last_report: Option<Instant> = None;
         loop {
             if let Err(e) = self.poller.wait(&mut events, None) {
                 eprintln!("core {id}: poll failed: {e}");
@@ -100,6 +106,7 @@ impl Core {
             }
             // One clock read per wake-up serves every command in the batch.
             ferrite_store::clock::tick();
+            let woke = Instant::now();
             ready.clear();
             ready.extend(events.iter());
             for ev in &ready {
@@ -126,6 +133,18 @@ impl Core {
                 if conn.finish_wake() == Status::Close {
                     self.close(ev.token);
                 }
+            }
+            // Every client on this core waited while this wake-up ran. Say
+            // so when that was long, at most once a second.
+            let took = woke.elapsed();
+            if took >= SLOW_WAKE && last_report.is_none_or(|t| t.elapsed() >= SLOW_WAKE_REPORT_GAP)
+            {
+                last_report = Some(Instant::now());
+                eprintln!(
+                    "core {id}: one wake-up took {} ms for {} events",
+                    took.as_millis(),
+                    ready.len()
+                );
             }
         }
     }
