@@ -118,8 +118,8 @@ start_server() {
 }
 
 # Prints "<cpu microseconds> <resident bytes>" for the running server: CPU
-# used since it started, and memory now. Docker: read the server process
-# in /proc on the Linux host. Apple container: `container stats`.
+# used since it started, and memory now. Docker: read the container's
+# cgroup on the Linux host (anonymous memory, so file cache is not counted). Apple container: `container stats`.
 FIND_STATS='
 import json, sys
 def walk(v, path=""):
@@ -143,17 +143,17 @@ usage() {
     container stats --no-stream --format json ferrite-bench-server 2>/dev/null | python3 -c "$FIND_STATS" 2>/dev/null || echo "0 0"
     return
   fi
-  local pid
-  pid=$("$ENGINE" inspect -f '{{.State.Pid}}' ferrite-bench-server 2>/dev/null) || { echo "0 0"; return; }
-  if [ -r "/proc/$pid/stat" ]; then
-    local ticks hz rss
-    ticks=$(awk '{print $14+$15+$16+$17}' "/proc/$pid/stat")
-    hz=$(getconf CLK_TCK)
-    rss=$(awk '/^VmRSS/ {print $2 * 1024}' "/proc/$pid/status")
-    echo "$((ticks * 1000000 / hz)) ${rss:-0}"
-  else
-    echo "0 0"
-  fi
+  # The whole container's cgroup, so servers that run under an entrypoint
+  # wrapper or in several processes are counted in full.
+  local id dir
+  id=$("$ENGINE" inspect -f '{{.Id}}' ferrite-bench-server 2>/dev/null) || { echo "0 0"; return; }
+  for dir in "/sys/fs/cgroup/system.slice/docker-$id.scope" "/sys/fs/cgroup/docker/$id"; do
+    if [ -r "$dir/cpu.stat" ]; then
+      echo "$(awk '/^usage_usec/ {print $2}' "$dir/cpu.stat") $(awk '/^anon / {print $2}' "$dir/memory.stat")"
+      return
+    fi
+  done
+  echo "0 0"
 }
 
 mib() { awk -v b="$1" 'BEGIN { printf "%.1f MiB", b / 1048576 }'; }
