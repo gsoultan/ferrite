@@ -193,7 +193,15 @@ impl StartupConfig {
             }
             "dir" => self.persist.dir = value.into(),
             "dbfilename" => self.persist.dbfilename = file_name(value)?,
-            "save" => self.persist.save = parse_save(value)?,
+            // Each `save` line adds rules, as in redis.conf; `save ""` clears them.
+            "save" => {
+                let rules = parse_save(value)?;
+                if rules.is_empty() {
+                    self.persist.save.clear();
+                } else {
+                    self.persist.save.extend(rules);
+                }
+            }
             "appendonly" => self.persist.appendonly = parse_yes_no(value)?,
             "appendfilename" => self.persist.appendfilename = file_name(value)?,
             "appendfsync" => {

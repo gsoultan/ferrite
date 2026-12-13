@@ -28,3 +28,33 @@ maxclients 10000
 # keys (allkeys-lru, allkeys-lfu, allkeys-random) or from keys with a TTL
 # (volatile-lru, volatile-lfu, volatile-random, volatile-ttl).
 maxmemory-policy noeviction
+
+# ---- Saving to disk (off by default: ferrite is a pure cache until you
+# turn one of these on).
+
+# Folder for the snapshot and the append-only file.
+# dir /var/lib/ferrite
+
+# Snapshot file, loaded at start when there is no append-only file.
+# dbfilename dump.ferrite
+
+# Take a snapshot in the background after <seconds> if at least <changes>
+# writes happened. Each line adds a rule; save "" removes them all. With
+# rules set, a last snapshot is also taken on shutdown.
+# save 3600 1
+# save 300 100
+# save 60 10000
+
+# Log every write to the append-only file, and replay it at start.
+# appendonly yes
+# appendfilename appendonly.aof
+
+# When the log reaches the disk: always (before each reply), everysec
+# (at most one second of writes lost on a power cut), or no (the OS
+# decides).
+# appendfsync everysec
+
+# Rewrite the log once it has grown by this percent since the last
+# rewrite, and is larger than the minimum size.
+# auto-aof-rewrite-percentage 100
+# auto-aof-rewrite-min-size 64mb
