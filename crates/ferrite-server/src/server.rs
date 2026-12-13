@@ -1,14 +1,15 @@
 //! State shared by all connections, and the per-connection session.
 
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Instant;
 
 use ferrite_store::{Db, Watch};
 
 use crate::config::Settings;
 use crate::gate::Gate;
+use crate::persist::Persist;
 use crate::pubsub::{Home, Hub, Subscriptions};
 
 /// Everything a command handler may need that outlives one connection.
@@ -23,6 +24,10 @@ pub struct Server {
     pub gate: Gate,
     /// Pub/sub subscriptions of every connection.
     pub hub: Arc<Hub>,
+    /// Snapshots and the append-only log.
+    pub persist: Persist,
+    /// This server, for work handed to other threads (BGSAVE).
+    me: Weak<Server>,
     next_client_id: AtomicU64,
 }
 
@@ -35,7 +40,23 @@ pub struct Stats {
 }
 
 impl Server {
+    /// A server that saves nothing to disk.
+    #[cfg(test)]
     pub fn new(db: Db, settings: Settings, port: u16) -> Self {
+        Server::build(db, settings, port, Persist::disabled(), Weak::new())
+    }
+
+    /// A shared server with the given persistence.
+    pub fn shared(db: Db, settings: Settings, port: u16, persist: Persist) -> Arc<Self> {
+        Arc::new_cyclic(|me| Server::build(db, settings, port, persist, me.clone()))
+    }
+
+    /// This server as an `Arc`, if it was made by [`Server::shared`].
+    pub fn arc(&self) -> Option<Arc<Server>> {
+        self.me.upgrade()
+    }
+
+    fn build(db: Db, settings: Settings, port: u16, persist: Persist, me: Weak<Server>) -> Self {
         db.set_policy(settings.policy());
         Server {
             db,
@@ -45,6 +66,8 @@ impl Server {
             port,
             gate: Gate::default(),
             hub: Arc::default(),
+            persist,
+            me,
             next_client_id: AtomicU64::new(1),
         }
     }
@@ -62,6 +85,7 @@ impl Server {
             watches: Vec::new(),
             home: None,
             subs: None,
+            replaying: false,
         }
     }
 }
@@ -84,6 +108,8 @@ pub struct Session {
     pub home: Option<Home>,
     /// Pub/sub subscriptions, once the connection has subscribed.
     pub subs: Option<Subscriptions>,
+    /// Replaying the append-only log at startup: writes are not logged.
+    pub replaying: bool,
 }
 
 impl Session {

@@ -31,10 +31,23 @@ pub fn exec(cx: &mut Ctx<'_>, _a: &[&[u8]], out: &mut Vec<u8>) {
         if watches.iter().any(|w| w.changed()) {
             return out.extend_from_slice(b"*-1\r\n");
         }
+        // In the log too, the writes stay one transaction.
+        let logged = !cx.sess.replaying
+            && srv.persist.aof_enabled()
+            && queue
+                .iter()
+                .any(|c| c.first().is_some_and(|n| super::is_write(n)));
+        if logged && let Some(mut log) = srv.persist.aof() {
+            log.log(&[b"MULTI"]);
+        }
         reply::array_len(out, queue.len());
         for cmd in &queue {
             let args: Vec<&[u8]> = cmd.iter().map(Vec::as_slice).collect();
             super::execute(cx, &args, out);
+        }
+        if logged && let Some(mut log) = srv.persist.aof() {
+            log.log(&[b"EXEC"]);
+            srv.persist.after_log(&mut log);
         }
     });
     // The watches end here, after the check.

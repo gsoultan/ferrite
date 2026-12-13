@@ -10,6 +10,7 @@ mod config;
 mod conn;
 mod core;
 mod gate;
+mod persist;
 mod pubsub;
 mod server;
 #[cfg(target_os = "linux")]
@@ -69,7 +70,12 @@ fn serve(cfg: StartupConfig) -> std::io::Result<()> {
     let settings = Settings::new(&cfg.settings).map_err(std::io::Error::other)?;
     let listener = TcpListener::bind((cfg.bind.as_str(), cfg.port))?;
     let local = listener.local_addr()?;
-    let srv = Arc::new(Server::new(Db::new(), settings, local.port()));
+    std::fs::create_dir_all(&cfg.persist.dir)?;
+    let persist = persist::open(&cfg.persist)?;
+    let srv = Server::shared(Db::new(), settings, local.port(), persist);
+    // Loaded before any client is served.
+    let loaded = persist::load(&srv)?;
+    persist::spawn(Arc::clone(&srv))?;
     let threads = cfg.threads.max(1);
     let uring = use_uring(cfg.io)?;
     let mut cores = Vec::with_capacity(threads);
@@ -81,6 +87,7 @@ fn serve(cfg: StartupConfig) -> std::io::Result<()> {
         env!("CARGO_PKG_VERSION"),
         if uring { "io_uring" } else { POLL_NAME },
     );
+    println!("{loaded}");
     if !local.ip().is_loopback() && !srv.settings.has_password() && srv.settings.protected_mode() {
         println!(
             "warning: no password set; protected mode will refuse non-local clients. \
@@ -98,6 +105,7 @@ fn serve(cfg: StartupConfig) -> std::io::Result<()> {
 
     ferrite_io::signals::wait_for_shutdown()?;
     println!("shutting down");
+    persist::shutdown(&srv);
     Ok(())
 }
 

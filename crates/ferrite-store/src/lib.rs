@@ -22,6 +22,7 @@ mod entry;
 pub mod glob;
 pub mod hash;
 mod pack;
+pub mod persist;
 mod prefetch;
 mod table;
 pub mod types;
@@ -1093,6 +1094,46 @@ impl Db {
             // Free the old entries here, outside other shards' locks.
             drop(old);
         });
+    }
+
+    /// Number of shards, for walking them one at a time.
+    pub fn shard_count(&self) -> usize {
+        SHARDS
+    }
+
+    /// Append the live keys of shard `idx` to a snapshot (see
+    /// [`persist`]). The shard is locked meanwhile; others are not.
+    /// Returns the number of keys written.
+    pub fn snapshot_shard(&self, idx: usize, out: &mut Vec<u8>) -> usize {
+        let g = self.lock_index(idx % SHARDS, clock::now_and_ticks());
+        let now = g.ticks;
+        let mut n = 0;
+        for (key, e, _) in g.data.map.iter() {
+            if e.is_expired(now) {
+                continue;
+            }
+            match e.object_id() {
+                None => persist::write_string(out, key, e.value(), e.ttl()),
+                Some(id) => match g.data.object(id) {
+                    Some(o) => persist::write_object(out, key, o, e.ttl()),
+                    None => continue,
+                },
+            }
+            n += 1;
+        }
+        n
+    }
+
+    /// A whole snapshot, shard by shard: each shard is consistent in
+    /// itself; for one moment across all, call it while no command runs.
+    pub fn snapshot(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        persist::begin(&mut out);
+        for i in 0..SHARDS {
+            self.snapshot_shard(i, &mut out);
+        }
+        persist::finish(&mut out);
+        out
     }
 
     /// Start watching `key` (WATCH): the returned watch reports whether

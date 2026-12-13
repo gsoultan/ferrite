@@ -185,6 +185,21 @@ pub fn info(cx: &mut Ctx<'_>, a: &[&[u8]]) -> Frame {
             srv.settings.policy_name(),
         ));
     }
+    if show("persistence") {
+        let p = &srv.persist;
+        out.push_str(&format!(
+            "# Persistence\r\nloading:0\r\nrdb_changes_since_last_save:{}\r\n\
+             rdb_bgsave_in_progress:{}\r\nrdb_last_save_time:{}\r\nrdb_last_bgsave_status:{}\r\n\
+             aof_enabled:{}\r\naof_rewrite_in_progress:{}\r\naof_current_size:{}\r\n\r\n",
+            p.changes_since_save(),
+            u8::from(p.bgsave_running()),
+            p.last_save(),
+            if p.last_save_ok() { "ok" } else { "err" },
+            u8::from(p.aof_enabled()),
+            u8::from(p.aof_rewriting()),
+            p.aof_size(),
+        ));
+    }
     if show("stats") {
         out.push_str(&format!(
             "# Stats\r\ntotal_connections_received:{}\r\ntotal_commands_processed:{}\r\n\

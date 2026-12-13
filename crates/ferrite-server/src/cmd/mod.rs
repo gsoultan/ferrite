@@ -21,6 +21,7 @@ mod admin;
 mod hashes;
 mod keys;
 mod lists;
+mod persist;
 mod pubsub;
 mod sets;
 mod strings;
@@ -232,6 +233,11 @@ pub static COMMANDS: &[Spec] = &[
     cmd!("client", -2, 0, admin::client),
     cmd!("command", -1, 0, admin::command),
     cmd!("time", 1, 0, admin::time),
+    // Persistence
+    cmd!("save", 1, 0, persist::save),
+    cmd!("bgsave", -1, 0, persist::bgsave),
+    cmd!("lastsave", 1, 0, persist::lastsave),
+    cmd!("bgrewriteaof", 1, 0, persist::bgrewriteaof),
 ];
 
 type Table = HashMap<&'static [u8], &'static Spec, KeyHashBuilder>;
@@ -295,10 +301,52 @@ pub fn execute(cx: &mut Ctx<'_>, args: &[&[u8]], out: &mut Vec<u8>) {
             "OOM command not allowed when used memory > 'maxmemory'.",
         );
     }
+    if spec.flags & WRITE != 0 && !cx.sess.replaying {
+        return run_write(cx, spec, args, out);
+    }
+    run(cx, spec, args, out);
+}
+
+fn run(cx: &mut Ctx<'_>, spec: &Spec, args: &[&[u8]], out: &mut Vec<u8>) {
     match spec.handler {
         Handler::Frame(f) => f(cx, args).encode(out),
         Handler::Direct(f) => f(cx, args, out),
     }
+}
+
+/// Run a write command, counting it for the `save` rules and adding it to
+/// the append-only log if it succeeded. The log stays locked while the
+/// command runs, so the log has writes in the order they happened.
+fn run_write(cx: &mut Ctx<'_>, spec: &Spec, args: &[&[u8]], out: &mut Vec<u8>) {
+    let p = &cx.srv.persist;
+    let start = out.len();
+    let Some(mut log) = p.aof() else {
+        run(cx, spec, args, out);
+        if p.counts_writes() && out.get(start) != Some(&b'-') {
+            p.wrote();
+        }
+        return;
+    };
+    run(cx, spec, args, out);
+    if out.get(start) == Some(&b'-') {
+        return;
+    }
+    if p.counts_writes() {
+        p.wrote();
+    }
+    persist::log_write(
+        cx,
+        spec.name,
+        args,
+        out.get(start..).unwrap_or_default(),
+        &mut log,
+    );
+    p.after_log(&mut log);
+}
+
+/// Whether `name` is a command that changes data.
+pub fn is_write(name: &[u8]) -> bool {
+    lookup(name).is_some_and(|s| s.flags & WRITE != 0)
 }
 
 /// Call `f` with the arguments as a slice of byte slices into `buf`, using

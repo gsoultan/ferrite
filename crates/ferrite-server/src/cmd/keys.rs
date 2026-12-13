@@ -171,7 +171,7 @@ pub fn persist(cx: &mut Ctx<'_>, a: &[&[u8]]) -> Frame {
 }
 
 /// Remaining TTL in ms: -2 missing, -1 no TTL.
-fn pttl_of(cx: &mut Ctx<'_>, key: &[u8]) -> i64 {
+pub(super) fn pttl_of(cx: &mut Ctx<'_>, key: &[u8]) -> i64 {
     let mut g = cx.srv.db.lock(key);
     let now = g.now();
     match g.get(key) {

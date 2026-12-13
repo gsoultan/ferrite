@@ -606,3 +606,177 @@ fn published_messages_reach_subscribers_on_every_core() {
         std::thread::sleep(Duration::from_millis(10));
     }
 }
+
+/// A fresh, empty folder for one test's saved files.
+fn temp_dir(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("ferrite-e2e-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Write one key of each type, one with a TTL.
+fn write_every_type(c: &mut Client) {
+    for line in [
+        "SET s hello",
+        "SET counter 10",
+        "INCRBY counter 5",
+        "SET ttl v EX 1000",
+        "HSET h f1 v1 f2 v2",
+        "RPUSH l a b c",
+        "LPUSH l z",
+        "SADD set x y z",
+        "ZADD z 1 a 2.5 b -3 c",
+        "SET gone x",
+        "DEL gone",
+    ] {
+        assert!(!c.cmd(line).starts_with('-'), "{line}");
+    }
+}
+
+fn check_every_type(c: &mut Client) {
+    assert_eq!(c.cmd("GET s"), "$hello");
+    assert_eq!(c.cmd("GET counter"), "$15");
+    let ttl: i64 = c.cmd("TTL ttl")[1..].parse().unwrap();
+    assert!((990..=1000).contains(&ttl), "ttl {ttl}");
+    assert_eq!(c.cmd("HGET h f2"), "$v2");
+    assert_eq!(c.cmd("LRANGE l 0 -1"), "[$z,$a,$b,$c]");
+    assert_eq!(c.cmd("SCARD set"), ":3");
+    assert_eq!(c.cmd("ZRANGE z 0 -1 WITHSCORES"), "[$c,$-3,$a,$1,$b,$2.5]");
+    assert_eq!(c.cmd("EXISTS gone"), ":0");
+}
+
+#[test]
+fn snapshots_survive_a_restart() {
+    let dir = temp_dir("snapshot");
+    let d = dir.to_str().unwrap();
+    {
+        let server = Server::start_with(&["--dir", d]);
+        let mut c = Client::new(&server);
+        write_every_type(&mut c);
+        assert_eq!(c.cmd("SAVE"), "+OK");
+        let saved: u64 = c.cmd("LASTSAVE")[1..].parse().unwrap();
+        assert!(saved > 1_700_000_000);
+    }
+    {
+        let server = Server::start_with(&["--dir", d]);
+        let mut c = Client::new(&server);
+        check_every_type(&mut c);
+        // BGSAVE runs beside clients and replaces the file when done.
+        c.cmd("SET after bgsave");
+        assert_eq!(c.cmd("BGSAVE"), "+Background saving started");
+        while c
+            .cmd("INFO persistence")
+            .contains("rdb_bgsave_in_progress:1")
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    let server = Server::start_with(&["--dir", d]);
+    let mut c = Client::new(&server);
+    check_every_type(&mut c);
+    assert_eq!(c.cmd("GET after"), "$bgsave");
+    drop(server);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn the_append_only_log_survives_a_crash() {
+    let dir = temp_dir("aof");
+    let d = dir.to_str().unwrap();
+    let args = ["--dir", d, "--appendonly", "yes", "--appendfsync", "always"];
+    {
+        let server = Server::start_with(&args);
+        let mut c = Client::new(&server);
+        write_every_type(&mut c);
+        // Random pops are logged as the members they removed.
+        c.cmd("SADD pop a b c d e");
+        c.cmd("SPOP pop 2");
+        c.cmd("MULTI");
+        c.cmd("INCR tx");
+        c.cmd("INCR tx");
+        assert_eq!(c.cmd("EXEC"), "[:1,:2]");
+        // The server is killed without warning when `server` drops.
+    }
+    let aof = dir.join("appendonly.aof");
+    {
+        let server = Server::start_with(&args);
+        let mut c = Client::new(&server);
+        check_every_type(&mut c);
+        assert_eq!(c.cmd("SCARD pop"), ":3");
+        assert_eq!(c.cmd("GET tx"), "$2");
+        let members = c.cmd("SMEMBERS pop");
+        std::fs::write(dir.join("members"), members).unwrap();
+        // Rewriting replaces the log with a snapshot and keeps later writes.
+        assert_eq!(
+            c.cmd("BGREWRITEAOF"),
+            "+Background append only file rewriting started"
+        );
+        while c
+            .cmd("INFO persistence")
+            .contains("aof_rewrite_in_progress:1")
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        c.cmd("INCR tx");
+    }
+    assert!(std::fs::read(&aof).unwrap().starts_with(b"FERRITE-AOF\x01"));
+    // A crash in the middle of writing a command leaves part of it.
+    let mut f = std::fs::OpenOptions::new().append(true).open(&aof).unwrap();
+    f.write_all(b"*3\r\n$3\r\nSET\r\n$4\r\nhalf").unwrap();
+    drop(f);
+    {
+        let server = Server::start_with(&args);
+        let mut c = Client::new(&server);
+        check_every_type(&mut c);
+        assert_eq!(c.cmd("GET tx"), "$3");
+        assert_eq!(c.cmd("EXISTS half"), ":0");
+        let members = std::fs::read_to_string(dir.join("members")).unwrap();
+        assert_eq!(c.cmd("SMEMBERS pop"), members);
+        c.cmd("SET last one");
+    }
+    // The cut-off command was dropped, and later writes follow it cleanly.
+    let server = Server::start_with(&args);
+    let mut c = Client::new(&server);
+    assert_eq!(c.cmd("GET last"), "$one");
+    drop(server);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_damaged_append_only_log_stops_the_start() {
+    let dir = temp_dir("aof-damaged");
+    std::fs::write(
+        dir.join("appendonly.aof"),
+        b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n#garbage\r\n*1\r\n$4\r\nPING\r\n",
+    )
+    .unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ferrite"))
+        .args(["--port", "0", "--dir", dir.to_str().unwrap()])
+        .args(["--appendonly", "yes"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let started = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if started.elapsed() > Duration::from_secs(10) {
+            let _ = child.kill();
+            panic!("the server started on a damaged log");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(!status.success());
+    let mut err = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut err)
+        .unwrap();
+    assert!(err.contains("damaged"), "{err}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

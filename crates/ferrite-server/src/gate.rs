@@ -41,6 +41,8 @@ thread_local! {
     static SLOT: usize = NEXT_SLOT.fetch_add(1, Ordering::Relaxed) % SLOTS;
     /// Shared holds this thread has on the gate (they nest).
     static HELD: Cell<usize> = const { Cell::new(0) };
+    /// Whether this thread is inside `exclusive` (it nests).
+    static ALONE: Cell<bool> = const { Cell::new(false) };
 }
 
 /// A shared hold, released on drop.
@@ -95,6 +97,9 @@ impl Gate {
     /// Run `f` with no other thread holding the gate. This thread's own
     /// shared holds are set aside meanwhile and restored after.
     pub fn exclusive<R>(&self, f: impl FnOnce() -> R) -> R {
+        if ALONE.with(Cell::get) {
+            return f();
+        }
         let own = HELD.with(|h| h.get());
         if own > 0 {
             self.slot().fetch_sub(1, Ordering::SeqCst);
@@ -111,7 +116,9 @@ impl Gate {
                 std::thread::yield_now();
             }
         }
+        ALONE.with(|a| a.set(true));
         let r = f();
+        ALONE.with(|a| a.set(false));
         self.exclusive.store(false, Ordering::SeqCst);
         if own > 0 {
             self.enter(1);
