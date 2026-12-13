@@ -5,6 +5,7 @@
 
 #[cfg(test)]
 mod alloc_count;
+mod blocking;
 mod cmd;
 mod config;
 mod conn;
@@ -95,6 +96,10 @@ fn serve(cfg: StartupConfig) -> std::io::Result<()> {
         );
     }
 
+    let blocking = Arc::clone(&srv.blocking);
+    std::thread::Builder::new()
+        .name("ferrite-block-timer".into())
+        .spawn(move || blocking.run_timer())?;
     let db = srv.db.clone();
     std::thread::Builder::new()
         .name("ferrite-expire".into())

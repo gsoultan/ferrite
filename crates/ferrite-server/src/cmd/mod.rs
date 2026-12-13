@@ -18,6 +18,7 @@ use ferrite_store::KeyHashBuilder;
 use crate::server::{Server, Session};
 
 mod admin;
+mod blocking;
 mod hashes;
 mod keys;
 mod lists;
@@ -136,6 +137,11 @@ pub static COMMANDS: &[Spec] = &[
     cmd!("lmove", 5, WRITE | DENYOOM, lists::lmove),
     cmd!("rpoplpush", 3, WRITE | DENYOOM, lists::rpoplpush),
     cmd!("lmpop", -4, WRITE, lists::lmpop),
+    cmd!("blpop", -3, WRITE, direct blocking::blpop),
+    cmd!("brpop", -3, WRITE, direct blocking::brpop),
+    cmd!("blmove", 6, WRITE | DENYOOM, direct blocking::blmove),
+    cmd!("brpoplpush", 4, WRITE | DENYOOM, direct blocking::brpoplpush),
+    cmd!("blmpop", -5, WRITE, direct blocking::blmpop),
     // Sets
     cmd!("sadd", -3, WRITE | DENYOOM, sets::sadd),
     cmd!("srem", -3, WRITE, sets::srem),
@@ -177,6 +183,10 @@ pub static COMMANDS: &[Spec] = &[
     cmd!("zremrangebylex", 4, WRITE, zsets::zremrangebylex),
     cmd!("zpopmin", -2, WRITE, zsets::zpopmin),
     cmd!("zpopmax", -2, WRITE, zsets::zpopmax),
+    cmd!("zmpop", -4, WRITE, zsets::zmpop),
+    cmd!("bzpopmin", -3, WRITE, direct blocking::bzpopmin),
+    cmd!("bzpopmax", -3, WRITE, direct blocking::bzpopmax),
+    cmd!("bzmpop", -5, WRITE, direct blocking::bzmpop),
     cmd!("zrandmember", -2, 0, zsets::zrandmember),
     cmd!("zscan", -3, 0, zsets::zscan),
     cmd!("zunion", -3, 0, zsets::zunion),
@@ -321,30 +331,30 @@ fn run(cx: &mut Ctx<'_>, spec: &Spec, args: &[&[u8]], out: &mut Vec<u8>) {
 /// the append-only log if it succeeded. The log stays locked while the
 /// command runs, so the log has writes in the order they happened.
 fn run_write(cx: &mut Ctx<'_>, spec: &Spec, args: &[&[u8]], out: &mut Vec<u8>) {
-    let p = &cx.srv.persist;
+    let srv = cx.srv;
+    let p = &srv.persist;
     let start = out.len();
-    let Some(mut log) = p.aof() else {
-        run(cx, spec, args, out);
-        if p.counts_writes() && out.get(start) != Some(&b'-') {
-            p.wrote();
-        }
-        return;
-    };
+    let mut log = p.aof();
     run(cx, spec, args, out);
-    if out.get(start) == Some(&b'-') {
+    // An error changed nothing; no reply yet means the command blocked.
+    if matches!(out.get(start), None | Some(b'-')) {
         return;
     }
     if p.counts_writes() {
         p.wrote();
     }
-    persist::log_write(
-        cx,
-        spec.name,
-        args,
-        out.get(start..).unwrap_or_default(),
-        &mut log,
-    );
-    p.after_log(&mut log);
+    if let Some(log) = log.as_mut() {
+        persist::log_write(
+            cx,
+            spec.name,
+            args,
+            out.get(start..).unwrap_or_default(),
+            log,
+        );
+        p.after_log(log);
+    }
+    drop(log);
+    srv.blocking.wrote(args.get(1..).unwrap_or_default());
 }
 
 /// Whether `name` is a command that changes data.

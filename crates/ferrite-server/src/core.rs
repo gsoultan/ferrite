@@ -194,6 +194,11 @@ impl Core {
         self.mail.take()
     }
 
+    /// Blocked connections on this core to run again: (slot, client id).
+    pub fn take_ready(&self) -> Vec<(usize, u64)> {
+        self.mail.take_ready()
+    }
+
     /// Account for a connection that was admitted and is now gone.
     pub fn closed(&self) {
         self.load.fetch_sub(1, Ordering::Relaxed);
@@ -274,6 +279,17 @@ impl PollCore {
                             continue;
                         };
                         if conn.take_mail(&mb) == Status::Close {
+                            self.close(slot);
+                        } else {
+                            mailed.push(slot);
+                        }
+                    }
+                    for (slot, client) in self.core.take_ready() {
+                        let Some(Some(conn)) = self.conns.get_mut(slot) else {
+                            continue;
+                        };
+                        if conn.retry_blocked(&self.core.srv, &mut scratch, client) == Status::Close
+                        {
                             self.close(slot);
                         } else {
                             mailed.push(slot);

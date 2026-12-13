@@ -176,9 +176,10 @@ pub fn info(cx: &mut Ctx<'_>, a: &[&[u8]]) -> Frame {
     }
     if show("clients") {
         out.push_str(&format!(
-            "# Clients\r\nconnected_clients:{}\r\nmaxclients:{}\r\n\r\n",
+            "# Clients\r\nconnected_clients:{}\r\nmaxclients:{}\r\nblocked_clients:{}\r\n\r\n",
             st.connected_clients.load(Ordering::Relaxed),
             srv.settings.maxclients(),
+            srv.blocking.count(),
         ));
     }
     if show("memory") {

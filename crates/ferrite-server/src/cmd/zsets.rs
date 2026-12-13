@@ -633,6 +633,52 @@ fn pop_with(cx: &mut Ctx<'_>, a: &[&[u8]], max: bool) -> Frame {
     reply(popped, true)
 }
 
+/// ZMPOP numkeys key... MIN|MAX [COUNT n]: pop from the first non-empty
+/// sorted set, `[key, [[member, score]...]]`.
+pub fn zmpop(cx: &mut Ctx<'_>, a: &[&[u8]]) -> Frame {
+    let [_, numkeys, rest @ ..] = a else {
+        return syntax_error();
+    };
+    let Some(n) = parse_i64(numkeys)
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|&n| n > 0)
+    else {
+        return Frame::err("ERR numkeys should be greater than 0");
+    };
+    let (Some(keys), Some(opts)) = (rest.get(..n), rest.get(n..)) else {
+        return syntax_error();
+    };
+    let (end, count): (&[u8], &[u8]) = match opts {
+        [e] => (e, b"1"),
+        [e, c, n] if is(c, "COUNT") => (e, n),
+        _ => return syntax_error(),
+    };
+    let max = if is(end, "MAX") {
+        true
+    } else if is(end, "MIN") {
+        false
+    } else {
+        return syntax_error();
+    };
+    if parse_i64(count).is_none_or(|n| n <= 0) {
+        return Frame::err("ERR count should be greater than 0");
+    }
+    for key in keys {
+        match pop_with(cx, &[b"zpop", key, count], max) {
+            Frame::Pairs(items) if items.is_empty() => {}
+            Frame::Pairs(items) => {
+                let items = items
+                    .into_iter()
+                    .map(|(m, s)| Frame::Array(vec![m, s]))
+                    .collect();
+                return Frame::Array(vec![Frame::Bulk(key.to_vec()), Frame::Array(items)]);
+            }
+            other => return other,
+        }
+    }
+    Frame::NullArray
+}
+
 pub fn zpopmin(cx: &mut Ctx<'_>, a: &[&[u8]]) -> Frame {
     pop_with(cx, a, false)
 }

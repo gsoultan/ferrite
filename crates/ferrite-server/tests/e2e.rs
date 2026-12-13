@@ -838,3 +838,82 @@ fn resp3_after_hello_3() {
     assert_eq!(c.reply(), "[$message,$ch,$again]");
     assert!(c.cmd("GET x").starts_with("-ERR Can't execute 'get'"));
 }
+
+#[test]
+fn blocking_pops_wait_for_writes_from_other_clients() {
+    let server = Server::start_with(&["--threads", "4"]);
+    let mut waiter = Client::new(&server);
+    let mut pusher = Client::new(&server);
+    // The waiter's next command waits behind its blocking one.
+    waiter.w.write_all(b"BLPOP q1 q2 0\r\nPING\r\n").unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(pusher.cmd("RPUSH q2 a b"), ":2");
+    assert_eq!(waiter.reply(), "[$q2,$a]");
+    assert_eq!(waiter.reply(), "+PONG");
+    assert_eq!(pusher.cmd("LRANGE q2 0 -1"), "[$b]");
+
+    // Data already there: no wait.
+    assert_eq!(waiter.cmd("BRPOP q2 0"), "[$q2,$b]");
+    // The timeout runs out: a null reply, after about that long.
+    let start = std::time::Instant::now();
+    assert_eq!(waiter.cmd("BLPOP q1 0.1"), "nil");
+    let took = start.elapsed();
+    assert!(
+        took >= Duration::from_millis(100) && took < Duration::from_secs(2),
+        "{took:?}"
+    );
+    assert_eq!(waiter.cmd("BLPOP q1 -1"), "-ERR timeout is negative");
+    assert_eq!(
+        waiter.cmd("BLPOP q1 abc"),
+        "-ERR timeout is not a float or out of range"
+    );
+
+    // Each waiter gets one item.
+    let mut waiters: Vec<Client> = (0..3).map(|_| Client::new(&server)).collect();
+    for w in &mut waiters {
+        w.w.write_all(b"BLPOP many 5\r\n").unwrap();
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(pusher.cmd("RPUSH many 1 2 3"), ":3");
+    let mut got: Vec<String> = waiters.iter_mut().map(Client::reply).collect();
+    got.sort();
+    assert_eq!(got, ["[$many,$1]", "[$many,$2]", "[$many,$3]"]);
+
+    // Moves, and sorted sets.
+    waiter
+        .w
+        .write_all(b"BLMOVE src dst RIGHT LEFT 5\r\n")
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(30));
+    pusher.cmd("RPUSH src x y");
+    assert_eq!(waiter.reply(), "$y");
+    assert_eq!(pusher.cmd("LRANGE dst 0 -1"), "[$y]");
+    waiter.w.write_all(b"BZPOPMIN z 5\r\n").unwrap();
+    std::thread::sleep(Duration::from_millis(30));
+    pusher.cmd("ZADD z 2 b 1 a");
+    assert_eq!(waiter.reply(), "[$z,$a,$1]");
+    assert_eq!(waiter.cmd("BZMPOP 1 1 z MAX COUNT 5"), "[$z,[[$b,$2]]]");
+    waiter
+        .w
+        .write_all(b"BLMPOP 5 2 l1 l2 RIGHT COUNT 2\r\n")
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(30));
+    pusher.cmd("RPUSH l2 a b c");
+    assert_eq!(waiter.reply(), "[$l2,[$c,$b]]");
+
+    // Inside MULTI nothing waits.
+    waiter.cmd("MULTI");
+    waiter.cmd("BLPOP nothing 0");
+    assert_eq!(waiter.cmd("EXEC"), "[nil]");
+
+    // A client that leaves while waiting takes nothing.
+    {
+        let mut gone = Client::new(&server);
+        gone.w.write_all(b"BLPOP left 0\r\n").unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    pusher.cmd("RPUSH left v");
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(pusher.cmd("LLEN left"), ":1");
+}

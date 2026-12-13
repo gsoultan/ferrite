@@ -174,6 +174,14 @@ pub fn run(core: Core, id: usize, mut ring: Ring) {
                     kill(slot);
                 }
             }
+            for (idx, client) in core.take_ready() {
+                if let Some((_, slot)) = slots.get(idx as u64)
+                    && !slot.dead
+                    && slot.conn.retry_blocked(core.srv(), &mut scratch, client) == Status::Close
+                {
+                    kill(slot);
+                }
+            }
             ring.queue().poll_readable(wake_fd, WAKER);
         }
         follow_up(&core, &mut scratch, &mut slots, ring.queue());

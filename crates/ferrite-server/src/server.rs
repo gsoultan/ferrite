@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use ferrite_store::{Db, Watch};
 
+use crate::blocking::{Blocked, Blocking};
 use crate::config::Settings;
 use crate::gate::Gate;
 use crate::persist::Persist;
@@ -26,6 +27,8 @@ pub struct Server {
     pub hub: Arc<Hub>,
     /// Snapshots and the append-only log.
     pub persist: Persist,
+    /// Connections waiting in blocking commands.
+    pub blocking: Arc<Blocking>,
     /// This server, for work handed to other threads (BGSAVE).
     me: Weak<Server>,
     next_client_id: AtomicU64,
@@ -67,6 +70,7 @@ impl Server {
             gate: Gate::default(),
             hub: Arc::default(),
             persist,
+            blocking: Arc::default(),
             me,
             next_client_id: AtomicU64::new(1),
         }
@@ -87,6 +91,9 @@ impl Server {
             subs: None,
             replaying: false,
             resp3: false,
+            blocked: None,
+            retry: None,
+            in_exec: false,
         }
     }
 }
@@ -113,6 +120,12 @@ pub struct Session {
     pub replaying: bool,
     /// Replies in RESP3 (after HELLO 3) instead of RESP2.
     pub resp3: bool,
+    /// Waiting in a blocking command; no other command runs meanwhile.
+    pub blocked: Option<Blocked>,
+    /// While a blocked command runs again: the deadline it had.
+    pub retry: Option<Option<Instant>>,
+    /// Running the commands of EXEC, where nothing blocks.
+    pub in_exec: bool,
 }
 
 impl Session {

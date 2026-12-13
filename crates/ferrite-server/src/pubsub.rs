@@ -30,6 +30,8 @@ fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 #[derive(Debug)]
 pub struct CoreMail {
     pending: Mutex<Vec<Arc<Mailbox>>>,
+    /// Blocked connections to run again: (slot, client id).
+    ready: Mutex<Vec<(usize, u64)>>,
     wake: Option<UnixStream>,
 }
 
@@ -37,6 +39,7 @@ impl CoreMail {
     pub fn new(wake: Option<UnixStream>) -> Self {
         CoreMail {
             pending: Mutex::default(),
+            ready: Mutex::default(),
             wake,
         }
     }
@@ -44,6 +47,23 @@ impl CoreMail {
     /// Mailboxes with messages, emptied.
     pub fn take(&self) -> Vec<Arc<Mailbox>> {
         std::mem::take(&mut *locked(&self.pending))
+    }
+
+    /// Have the core run the blocked command of `client` in `slot` again.
+    pub fn ready(&self, slot: usize, client: u64) {
+        locked(&self.ready).push((slot, client));
+        self.wake();
+    }
+
+    /// Blocked connections to run again, emptied.
+    pub fn take_ready(&self) -> Vec<(usize, u64)> {
+        std::mem::take(&mut *locked(&self.ready))
+    }
+
+    fn wake(&self) {
+        if let Some(w) = &self.wake {
+            let _ = (&*w).write(&[2]);
+        }
     }
 }
 
@@ -132,9 +152,7 @@ impl Hub {
             && let Some(home) = &mb.home
         {
             locked(&home.mail.pending).push(Arc::clone(mb));
-            if let Some(w) = &home.mail.wake {
-                let _ = (&*w).write(&[2]);
-            }
+            home.mail.wake();
         }
     }
 

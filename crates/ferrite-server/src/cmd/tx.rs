@@ -44,10 +44,12 @@ pub fn exec(cx: &mut Ctx<'_>, _a: &[&[u8]], out: &mut Vec<u8>) {
             log.log(&[b"MULTI"]);
         }
         reply::array_len(out, queue.len());
+        cx.sess.in_exec = true;
         for cmd in &queue {
             let args: Vec<&[u8]> = cmd.iter().map(Vec::as_slice).collect();
             super::execute(cx, &args, out);
         }
+        cx.sess.in_exec = false;
         if logged && let Some(mut log) = srv.persist.aof() {
             log.log(&[b"EXEC"]);
             srv.persist.after_log(&mut log);
