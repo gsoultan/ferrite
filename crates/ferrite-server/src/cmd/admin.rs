@@ -263,7 +263,10 @@ pub fn config(cx: &mut Ctx<'_>, a: &[&[u8]]) -> Frame {
             }
         }
         match cx.srv.settings.store(&next) {
-            Ok(()) => Frame::ok(),
+            Ok(()) => {
+                cx.srv.db.set_policy(cx.srv.settings.policy());
+                Frame::ok()
+            }
             Err(e) => Frame::err(format!("ERR CONFIG SET failed - {e}")),
         }
     } else if is(sub, "RESETSTAT") {

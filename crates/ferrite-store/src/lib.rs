@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
+mod access;
 mod arena;
 pub mod clock;
 mod entry;
@@ -22,6 +23,7 @@ pub mod hash;
 mod prefetch;
 mod table;
 
+use access::Track;
 pub use entry::{Entry, EntryRef};
 pub use hash::KeyHashBuilder;
 
@@ -50,6 +52,7 @@ impl ShardData {
             volatile: 0,
             mem: 0,
             mem_delta: 0,
+            track: Track::None,
         }
     }
 }
@@ -68,6 +71,9 @@ struct ShardData {
     /// Memory change not yet added to the shared counter. Batching it keeps
     /// threads from fighting over one cache line on every write.
     mem_delta: isize,
+    /// What uses of a key to record, set by the eviction policy. Kept in
+    /// every shard so reading it costs nothing once the shard is locked.
+    track: Track,
 }
 
 /// Flush a shard's memory delta to the shared counter once it reaches this
@@ -87,6 +93,7 @@ pub struct Db {
     shards: Arc<[Mutex<ShardData>]>,
     hasher: KeyHashBuilder,
     counters: Arc<Counters>,
+    pool: Arc<Mutex<EvictionPool>>,
 }
 
 impl Default for Db {
@@ -111,7 +118,25 @@ impl ShardGuard<'_> {
     /// sweep to free.
     pub fn get(&mut self, key: &[u8]) -> Option<EntryRef<'_>> {
         let now = self.ticks;
-        self.data.map.get(key).filter(|e| !e.is_expired(now))
+        if self.data.track == Track::None {
+            return self.data.map.get(key).filter(|e| !e.is_expired(now));
+        }
+        let pos = self.data.map.find(key)?;
+        self.touch(pos);
+        self.data.map.entry(pos).filter(|e| !e.is_expired(now))
+    }
+
+    /// Record a use of the entry at `pos` for LRU or LFU eviction.
+    fn touch(&mut self, pos: table::Pos) {
+        if self.data.track == Track::None {
+            return;
+        }
+        if let Some(old) = self.data.map.access(pos) {
+            let new = access::touched(self.data.track, old, self.ticks);
+            if new != old {
+                self.data.map.set_access(pos, new);
+            }
+        }
     }
 
     pub fn contains(&mut self, key: &[u8]) -> bool {
@@ -136,6 +161,7 @@ impl ShardGuard<'_> {
     pub fn put(&mut self, key: &[u8], value: &[u8], expires_at: Option<Instant>) {
         let ttl = expires_at.map_or(0, clock::to_ticks);
         let now = self.ticks;
+        let track = self.data.track;
         let map = &mut self.data.map;
         let (delta, old_ttl) = if let Some((pos, e)) = map.lookup(key) {
             let (old_ttl, expired) = (e.ttl(), e.is_expired(now));
@@ -147,9 +173,12 @@ impl ShardGuard<'_> {
                 fill(dst, value);
                 delta = d;
             }
+            // The entry may have moved, but its position in the table holds.
+            self.touch(pos);
             (delta, old_ttl)
         } else {
-            let Some(pos) = map.insert_new(key, value, ttl) else {
+            let fresh = access::fresh(track, now);
+            let Some(pos) = map.insert_new(key, value, ttl, fresh) else {
                 return;
             };
             (signed(map.footprint(pos)), 0)
@@ -199,13 +228,16 @@ impl ShardGuard<'_> {
     }
 
     /// The position of a live `key`, deleting it first if it has expired.
+    /// Counts as a use of the key.
     fn live(&mut self, key: &[u8]) -> Option<(table::Pos, usize, u64)> {
         let (pos, e) = self.data.map.lookup(key)?;
         if e.is_expired(self.ticks) {
             self.remove_at(pos);
             return None;
         }
-        Some((pos, e.value().len(), e.ttl()))
+        let found = (pos, e.value().len(), e.ttl());
+        self.touch(pos);
+        Some(found)
     }
 
     /// Give a live entry a value of `len` bytes (keeping the start of the
@@ -375,14 +407,168 @@ impl ShardGuard<'_> {
         false
     }
 
-    /// Delete some key (eviction policy allkeys-random).
-    fn evict_any(&mut self) -> bool {
-        let Some(pos) = self.data.map.iter().next().map(|(_, _, p)| p) else {
+    /// Delete the least useful of a few sampled keys: the longest idle
+    /// (LRU), the least used (LFU), or any (`Track::None`, random). With
+    /// `volatile`, only keys with a TTL are candidates. `rng` picks where
+    /// in the table to sample.
+    fn evict_sampled(&mut self, track: Track, volatile: bool, rng: u64) -> bool {
+        if self.data.map.len() == 0 || (volatile && self.data.volatile == 0) {
+            return false;
+        }
+        let want = if track == Track::None {
+            1
+        } else {
+            EVICTION_SAMPLES
+        };
+        let mut found = [table::Pos::default(); EVICTION_SAMPLES];
+        let out = found.get_mut(..want).unwrap_or_default();
+        let start = usize::try_from(rng).unwrap_or(0);
+        let keep = |e: EntryRef<'_>| !volatile || e.ttl() != 0;
+        let mut n = self.data.map.sample(start, SAMPLE_GROUPS, out, keep);
+        if n == 0 {
+            // Candidates are rare here: look through the whole table.
+            n = self.data.map.sample(start, usize::MAX, out, keep);
+        }
+        let now = self.ticks;
+        let best = found
+            .get(..n)
+            .unwrap_or_default()
+            .iter()
+            .copied()
+            .max_by_key(|&pos| {
+                self.data
+                    .map
+                    .access(pos)
+                    .map_or(0, |a| access::eviction_score(track, a, now))
+            });
+        let Some(pos) = best else {
             return false;
         };
         self.remove_at(pos);
         self.flush_mem();
         true
+    }
+
+    /// Sample keys of this shard (number `shard`) into the eviction pool.
+    fn offer_candidates(
+        &mut self,
+        track: Track,
+        volatile: bool,
+        rng: u64,
+        shard: usize,
+        pool: &mut EvictionPool,
+    ) {
+        if self.data.map.len() == 0 || (volatile && self.data.volatile == 0) {
+            return;
+        }
+        let mut found = [table::Pos::default(); POOL_SAMPLES];
+        let start = usize::try_from(rng).unwrap_or(0);
+        let keep = |e: EntryRef<'_>| !volatile || e.ttl() != 0;
+        let mut n = self.data.map.sample(start, SAMPLE_GROUPS, &mut found, keep);
+        if n == 0 {
+            n = self.data.map.sample(start, usize::MAX, &mut found, keep);
+        }
+        let now = self.ticks;
+        for &pos in found.get(..n).unwrap_or_default() {
+            let score = self
+                .data
+                .map
+                .access(pos)
+                .map_or(0, |a| access::eviction_score(track, a, now));
+            if pool.wants(score)
+                && let Some(key) = self.data.map.key(pos)
+            {
+                pool.insert(score, shard, key);
+            }
+        }
+    }
+
+    /// Evict `key` if it is still here (and has a TTL, with `volatile`).
+    fn evict_key(&mut self, key: &[u8], volatile: bool) -> bool {
+        let Some((pos, e)) = self.data.map.lookup(key) else {
+            return false;
+        };
+        if volatile && e.ttl() == 0 {
+            return false;
+        }
+        self.remove_at(pos);
+        self.flush_mem();
+        true
+    }
+}
+
+/// Keys sampled per shard visit when filling the eviction pool.
+const POOL_SAMPLES: usize = 5;
+/// Candidates the eviction pool keeps.
+const POOL_SIZE: usize = 16;
+
+/// The best eviction candidates seen so far, across evictions and shards,
+/// as in Redis: each eviction samples a few keys into the pool and evicts
+/// the best candidate in it, so a key that looked good once is not
+/// forgotten when the next sample is worse. Key buffers are reused.
+#[derive(Debug, Default)]
+struct EvictionPool {
+    policy: Option<EvictionPolicy>,
+    /// (score, shard, key); higher scores are evicted first.
+    entries: Vec<(u32, usize, Vec<u8>)>,
+    spare: Vec<Vec<u8>>,
+}
+
+impl EvictionPool {
+    /// Forget candidates chosen under another policy.
+    fn use_policy(&mut self, policy: EvictionPolicy) {
+        if self.policy != Some(policy) {
+            self.policy = Some(policy);
+            while let Some((_, _, key)) = self.entries.pop() {
+                self.spare.push(key);
+            }
+        }
+    }
+
+    fn wants(&self, score: u32) -> bool {
+        self.entries.len() < POOL_SIZE || self.entries.iter().any(|e| e.0 < score)
+    }
+
+    fn insert(&mut self, score: u32, shard: usize, key: &[u8]) {
+        if self.entries.iter().any(|e| e.1 == shard && e.2 == key) {
+            return;
+        }
+        if self.entries.len() >= POOL_SIZE {
+            let worst = self
+                .entries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| e.0)
+                .map(|(i, _)| i);
+            match worst {
+                Some(i) if self.entries.get(i).is_some_and(|e| e.0 < score) => {
+                    let (_, _, old) = self.entries.swap_remove(i);
+                    self.spare.push(old);
+                }
+                _ => return,
+            }
+        }
+        let mut buf = self.spare.pop().unwrap_or_default();
+        buf.clear();
+        buf.extend_from_slice(key);
+        self.entries.push((score, shard, buf));
+    }
+
+    /// The best candidate, taken out of the pool. Give its buffer back
+    /// with [`recycle`](Self::recycle).
+    fn take_best(&mut self) -> Option<(usize, Vec<u8>)> {
+        let best = self
+            .entries
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, e)| e.0)
+            .map(|(i, _)| i)?;
+        let (_, shard, key) = self.entries.swap_remove(best);
+        Some((shard, key))
+    }
+
+    fn recycle(&mut self, key: Vec<u8>) {
+        self.spare.push(key);
     }
 }
 
@@ -407,13 +593,45 @@ impl<'a> MultiGuard<'a> {
     }
 }
 
-/// How to free memory when `maxmemory` is reached.
+/// How to free memory when `maxmemory` is reached (Redis' policies).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EvictionPolicy {
     NoEviction,
     AllKeysRandom,
+    AllKeysLru,
+    AllKeysLfu,
+    VolatileRandom,
+    VolatileLru,
+    VolatileLfu,
     VolatileTtl,
 }
+
+impl EvictionPolicy {
+    fn track(self) -> Track {
+        match self {
+            EvictionPolicy::AllKeysLru | EvictionPolicy::VolatileLru => Track::Lru,
+            EvictionPolicy::AllKeysLfu | EvictionPolicy::VolatileLfu => Track::Lfu,
+            _ => Track::None,
+        }
+    }
+
+    fn volatile_only(self) -> bool {
+        matches!(
+            self,
+            EvictionPolicy::VolatileRandom
+                | EvictionPolicy::VolatileLru
+                | EvictionPolicy::VolatileLfu
+                | EvictionPolicy::VolatileTtl
+        )
+    }
+}
+
+/// Keys compared per eviction. Redis compares 5 and keeps a pool of good
+/// candidates between evictions; comparing 10 at once comes as close to
+/// exact LRU without the pool (Redis documents 10 as near-exact).
+const EVICTION_SAMPLES: usize = 10;
+/// Groups (of 8 slots) an eviction looks through before scanning a shard.
+const SAMPLE_GROUPS: usize = 64;
 
 impl Db {
     pub fn new() -> Self {
@@ -425,6 +643,15 @@ impl Db {
             shards: shards.into(),
             hasher,
             counters: Arc::default(),
+            pool: Arc::default(),
+        }
+    }
+
+    /// Record key uses the way `policy` needs them (nothing, LRU or LFU).
+    /// Call at startup and whenever the policy changes.
+    pub fn set_policy(&self, policy: EvictionPolicy) {
+        for shard in self.shards.iter() {
+            shard.lock().unwrap_or_else(|e| e.into_inner()).track = policy.track();
         }
     }
 
@@ -675,19 +902,41 @@ impl Db {
     /// Evict keys until `used_memory` is at most `limit`.
     /// Returns false if the policy could not free enough memory.
     pub fn evict_to(&self, limit: usize, policy: EvictionPolicy, seed: u64) -> bool {
+        self.evict_at(limit, policy, seed, clock::now_and_ticks)
+    }
+
+    fn evict_at(
+        &self,
+        limit: usize,
+        policy: EvictionPolicy,
+        seed: u64,
+        now: impl Fn() -> (Instant, u64),
+    ) -> bool {
         if policy == EvictionPolicy::NoEviction {
             return self.used_memory() <= limit;
         }
+        let mut rng = seed | 1;
         let mut idx = (seed as usize) % SHARDS;
+        // LRU and LFU go through the shared pool of candidates, unless
+        // another core is using it right now.
+        if policy.track() != Track::None
+            && let Ok(mut pool) = self.pool.try_lock()
+        {
+            pool.use_policy(policy);
+            return self.evict_pooled(limit, policy, &mut pool, rng, idx, &now);
+        }
         let mut empty_in_a_row = 0;
         while self.used_memory() > limit {
             if empty_in_a_row >= SHARDS {
                 return false;
             }
-            let mut g = self.lock_index(idx, clock::now_and_ticks());
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            let mut g = self.lock_index(idx, now());
             let freed = match policy {
                 EvictionPolicy::VolatileTtl => g.evict_soonest(),
-                _ => g.evict_any(),
+                p => g.evict_sampled(p.track(), p.volatile_only(), rng),
             };
             drop(g);
             if freed {
@@ -697,6 +946,45 @@ impl Db {
                 empty_in_a_row += 1;
             }
             idx = (idx + 1) % SHARDS;
+        }
+        true
+    }
+
+    fn evict_pooled(
+        &self,
+        limit: usize,
+        policy: EvictionPolicy,
+        pool: &mut EvictionPool,
+        mut rng: u64,
+        mut idx: usize,
+        now: &impl Fn() -> (Instant, u64),
+    ) -> bool {
+        let (track, volatile) = (policy.track(), policy.volatile_only());
+        let mut empty_in_a_row = 0;
+        while self.used_memory() > limit {
+            if empty_in_a_row >= SHARDS {
+                return false;
+            }
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            self.lock_index(idx, now())
+                .offer_candidates(track, volatile, rng, idx, pool);
+            idx = (idx + 1) % SHARDS;
+            let mut freed = false;
+            while let Some((shard, key)) = pool.take_best() {
+                freed = self.lock_index(shard, now()).evict_key(&key, volatile);
+                pool.recycle(key);
+                if freed {
+                    break;
+                }
+            }
+            if freed {
+                self.counters.evicted_keys.fetch_add(1, Ordering::Relaxed);
+                empty_in_a_row = 0;
+            } else {
+                empty_in_a_row += 1;
+            }
         }
         true
     }
@@ -794,20 +1082,21 @@ mod tests {
     #[test]
     fn append_and_set_range_keep_ttl_and_memory_accounting() {
         let db = Db::new();
-        set(&db, b"k", b"ab", Some(Duration::from_secs(60)));
+        // 15 bytes packed (with the deadline) in a 16-byte chunk.
+        set(&db, b"k", b"a", Some(Duration::from_secs(60)));
         let before = db.used_memory_exact();
-        assert_eq!(db.lock(b"k").append(b"k", b"cd"), Some(4));
+        assert_eq!(db.lock(b"k").append(b"k", b"b"), Some(2));
         // Still fits the same chunk, so memory use is unchanged.
         assert_eq!(db.used_memory_exact(), before);
         // Growing well past it moves the entry to a bigger home.
-        assert_eq!(db.lock(b"k").append(b"k", &[b'x'; 96]), Some(100));
+        assert_eq!(db.lock(b"k").append(b"k", &[b'x'; 96]), Some(98));
         assert!(db.used_memory_exact() >= before + 96);
-        assert_eq!(db.lock(b"k").set_range(b"k", 102, b"yz"), Some(104));
+        assert_eq!(db.lock(b"k").set_range(b"k", 100, b"yz"), Some(102));
         let mut g = db.lock(b"k");
         let e = g.get(b"k").unwrap();
         assert!(e.expires_at().is_some());
-        assert_eq!(&e.value()[..4], b"abcd");
-        assert_eq!(&e.value()[100..], b"\0\0yz");
+        assert_eq!(&e.value()[..2], b"ab");
+        assert_eq!(&e.value()[98..], b"\0\0yz");
         assert_eq!(g.append(b"missing", b"x"), None);
         drop(g);
         db.lock(b"k").delete(b"k");
@@ -821,7 +1110,7 @@ mod tests {
             let k = format!("key:{i:012}");
             set(&db, k.as_bytes(), b"xxx", None);
         }
-        // 22 packed bytes go in a 24-byte chunk, plus the table share.
+        // 24 packed bytes fill a 24-byte chunk, plus the table share.
         assert_eq!(db.used_memory_exact(), 100_000 * (24 + table::SLOT_SHARE));
     }
 
@@ -844,6 +1133,111 @@ mod tests {
         seen.sort();
         seen.dedup();
         assert_eq!(seen.len(), 111); // k1, k10..k19, k100..k199
+    }
+
+    const SEC: u64 = 1_000_000_000;
+
+    /// Lock `key`'s shard as if the clock read `ticks`.
+    fn lock_at<'a>(db: &'a Db, key: &[u8], ticks: u64) -> ShardGuard<'a> {
+        db.lock_index(db.shard_index(key), (clock::from_ticks(ticks), ticks))
+    }
+
+    /// Fill `n` keys, use the even ones as `uses` says, then evict a
+    /// quarter of the memory at `evict_t`. Returns the share of evicted
+    /// keys that were not used (ideally all: half the keys were not).
+    fn evicted_that_were_unused(
+        policy: EvictionPolicy,
+        n: u32,
+        uses: impl Fn(&Db, &[u8]),
+        evict_t: u64,
+    ) -> f64 {
+        let db = Db::new();
+        db.set_policy(policy);
+        for i in 0..n {
+            let k = format!("key:{i}");
+            lock_at(&db, k.as_bytes(), SEC).put(k.as_bytes(), b"v", None);
+        }
+        for i in (0..n).step_by(2) {
+            uses(&db, format!("key:{i}").as_bytes());
+        }
+        let limit = db.used_memory_exact() / 4 * 3;
+        assert!(db.evict_at(limit, policy, 7, || (clock::from_ticks(evict_t), evict_t)));
+        assert!(db.used_memory_exact() <= limit);
+        let (mut unused, mut evicted) = (0u32, 0u32);
+        for i in 0..n {
+            let k = format!("key:{i}");
+            if lock_at(&db, k.as_bytes(), evict_t)
+                .data
+                .map
+                .find(k.as_bytes())
+                .is_none()
+            {
+                evicted += 1;
+                unused += u32::from(i % 2 == 1);
+            }
+        }
+        f64::from(unused) / f64::from(evicted)
+    }
+
+    #[test]
+    fn lru_eviction_keeps_recently_used_keys() {
+        let touch_later = |db: &Db, k: &[u8]| {
+            lock_at(db, k, 100 * SEC).get(k);
+        };
+        let lru =
+            evicted_that_were_unused(EvictionPolicy::AllKeysLru, 20_000, touch_later, 200 * SEC);
+        let random = evicted_that_were_unused(
+            EvictionPolicy::AllKeysRandom,
+            20_000,
+            touch_later,
+            200 * SEC,
+        );
+        // Sampling is approximate, as in Redis, but close to exact here and
+        // far better than chance.
+        assert!(lru > 0.99, "lru: {lru:.3} of evicted keys were idle");
+        assert!(random < 0.6, "random: {random:.3}");
+    }
+
+    #[test]
+    fn lfu_eviction_keeps_frequently_used_keys() {
+        let use_often = |db: &Db, k: &[u8]| {
+            let mut g = lock_at(db, k, 2 * SEC);
+            for _ in 0..100 {
+                g.get(k);
+            }
+        };
+        let lfu = evicted_that_were_unused(EvictionPolicy::AllKeysLfu, 20_000, use_often, 3 * SEC);
+        assert!(lfu > 0.99, "lfu: {lfu:.3} of evicted keys were unused");
+    }
+
+    #[test]
+    fn volatile_policies_only_evict_keys_with_a_ttl() {
+        for policy in [
+            EvictionPolicy::VolatileLru,
+            EvictionPolicy::VolatileLfu,
+            EvictionPolicy::VolatileRandom,
+            EvictionPolicy::VolatileTtl,
+        ] {
+            let db = Db::new();
+            db.set_policy(policy);
+            for i in 0..2000u32 {
+                let ttl = (i % 2 == 0).then(|| Duration::from_secs(1000));
+                set(&db, format!("k{i}").as_bytes(), &[0u8; 50], ttl);
+            }
+            let start = db.used_memory_exact();
+            // A quarter of the memory: the keys with a TTL can cover it.
+            assert!(db.evict_to(start / 4 * 3, policy, 3), "{policy:?}");
+            for i in (1..2000u32).step_by(2) {
+                assert!(
+                    db.lock(format!("k{i}").as_bytes())
+                        .contains(format!("k{i}").as_bytes()),
+                    "{policy:?} evicted k{i}, which has no TTL"
+                );
+            }
+            // Asking for everything fails once no key with a TTL is left.
+            assert!(!db.evict_to(0, policy, 3), "{policy:?}");
+            assert_eq!(db.len(), 1000, "{policy:?}");
+        }
     }
 
     #[test]

@@ -55,6 +55,13 @@ pub struct Conn {
     /// Replies not yet written are `out[sent..]`.
     out: Vec<u8>,
     sent: usize,
+    /// io_uring only: reply bytes handed to the kernel and not yet sent,
+    /// and an empty buffer to swap in for `out` while they are.
+    inflight: usize,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    spare: Vec<u8>,
+    /// Output goes through io_uring: never write to the socket directly.
+    uring: bool,
     /// Close once the pending output is written.
     closing: bool,
     /// Reading stopped because output backed up; data may be waiting in
@@ -79,9 +86,15 @@ pub struct Scratch {
 }
 
 impl Scratch {
-    pub fn new() -> Self {
+    /// `read_buffer`: whether this core reads sockets itself (epoll and
+    /// kqueue) rather than through io_uring's buffers.
+    pub fn new(read_buffer: bool) -> Self {
         Scratch {
-            read: vec![0; SHARED_READ_BUFFER],
+            read: if read_buffer {
+                vec![0; SHARED_READ_BUFFER]
+            } else {
+                Vec::new()
+            },
             starts: Vec::with_capacity(BATCH),
             ranges: Vec::with_capacity(BATCH * 4),
         }
@@ -105,7 +118,7 @@ enum Step {
 }
 
 impl Conn {
-    pub fn new(socket: TcpStream, sess: Session) -> Self {
+    pub fn new(socket: TcpStream, sess: Session, uring: bool) -> Self {
         Conn {
             socket,
             sess,
@@ -114,6 +127,9 @@ impl Conn {
             filled: 0,
             out: Vec::new(),
             sent: 0,
+            inflight: 0,
+            spare: Vec::new(),
+            uring,
             closing: false,
             paused: false,
         }
@@ -124,7 +140,100 @@ impl Conn {
     }
 
     fn pending_output(&self) -> usize {
-        self.out.len().saturating_sub(self.sent)
+        self.out.len().saturating_sub(self.sent) + self.inflight
+    }
+
+    /// Run the commands in newly received bytes (io_uring). Bytes that do
+    /// not make a whole command yet, or that wait for output to drain, stay
+    /// in the connection's own buffer.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn feed(&mut self, srv: &Server, scratch: &mut Scratch, data: &[u8]) -> Status {
+        if self.filled == 0 {
+            let (status, consumed) =
+                self.run_commands(srv, data, &mut scratch.starts, &mut scratch.ranges);
+            if status == Status::Close {
+                return Status::Close;
+            }
+            self.keep_tail(data.get(consumed..).unwrap_or_default());
+            return Status::Open;
+        }
+        let need = self.filled + data.len();
+        if need > MAX_QUERY_BUFFER {
+            Frame::err("ERR Protocol error: query buffer limit exceeded").encode(&mut self.out);
+            self.closing = true;
+            return Status::Open;
+        }
+        if self.input.len() < need {
+            self.input
+                .resize(need.max(self.input.len() * 2).max(CHUNK), 0);
+        }
+        if let Some(dst) = self.input.get_mut(self.filled..need) {
+            dst.copy_from_slice(data);
+            self.filled = need;
+        }
+        self.serve_buffered(srv, scratch)
+    }
+
+    /// Run commands held back while output was backed up (io_uring).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn resume(&mut self, srv: &Server, scratch: &mut Scratch) -> Status {
+        if self.filled > 0 && !self.closing && self.pending_output() < MAX_PENDING_OUTPUT {
+            return self.serve_buffered(srv, scratch);
+        }
+        Status::Open
+    }
+
+    /// Whether to ask for more input now (io_uring).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn wants_input(&self) -> bool {
+        !self.closing && self.pending_output() < MAX_PENDING_OUTPUT
+    }
+
+    /// Bytes received but not run yet.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn buffered(&self) -> usize {
+        self.filled
+    }
+
+    /// Whether the connection has said goodbye and sent everything.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn finished(&self) -> bool {
+        self.closing && self.pending_output() == 0
+    }
+
+    /// The replies to send now, if any and none are on their way
+    /// (io_uring). They count as pending until [`sent`](Self::sent).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn take_output(&mut self) -> Option<Vec<u8>> {
+        if self.inflight > 0 || self.out.is_empty() {
+            return None;
+        }
+        let out = std::mem::replace(&mut self.out, std::mem::take(&mut self.spare));
+        self.inflight = out.len();
+        Some(out)
+    }
+
+    /// The kernel sent `buf` up to `end`. Returns the rest if some is
+    /// left, otherwise keeps the buffer for reuse.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn sent(&mut self, mut buf: Vec<u8>, end: usize) -> Option<(Vec<u8>, usize)> {
+        if end < buf.len() {
+            self.inflight = buf.len() - end;
+            return Some((buf, end));
+        }
+        self.inflight = 0;
+        buf.clear();
+        if buf.capacity() <= SHRINK_ABOVE {
+            self.spare = buf;
+        }
+        None
+    }
+
+    /// Stop both directions, so operations the kernel holds for this
+    /// socket finish.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn shutdown(&self) {
+        let _ = self.socket.shutdown(std::net::Shutdown::Both);
     }
 
     /// Handle a readiness event. `scratch` holds the core's shared
@@ -420,7 +529,8 @@ impl Conn {
 
     /// If too many reply bytes are waiting, try to send some.
     fn make_room(&mut self) -> Status {
-        if self.pending_output() >= MAX_PENDING_OUTPUT {
+        // With io_uring the core sends once this wake-up's commands ran.
+        if !self.uring && self.pending_output() >= MAX_PENDING_OUTPUT {
             return self.flush();
         }
         Status::Open

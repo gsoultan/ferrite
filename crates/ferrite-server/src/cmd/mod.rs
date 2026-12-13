@@ -636,4 +636,38 @@ mod tests {
         assert_eq!(run(&srv, &mut s, "DEL a"), Frame::Integer(1));
         assert_eq!(run(&srv, &mut s, "SET b 1"), Frame::ok());
     }
+
+    #[test]
+    fn allkeys_lfu_keeps_the_keys_clients_read() {
+        let srv = server();
+        let mut s = session(&srv);
+        assert_eq!(
+            run(&srv, &mut s, "CONFIG SET maxmemory-policy allkeys-lfu"),
+            Frame::ok()
+        );
+        for i in 0..200 {
+            run(&srv, &mut s, &format!("SET hot:{i} {}", "v".repeat(100)));
+        }
+        for _ in 0..50 {
+            for i in 0..200 {
+                run(&srv, &mut s, &format!("GET hot:{i}"));
+            }
+        }
+        // Cap memory at what is used now, then write as much again.
+        let used = srv.db.used_memory_exact();
+        assert_eq!(
+            run(&srv, &mut s, &format!("CONFIG SET maxmemory {used}")),
+            Frame::ok()
+        );
+        for i in 0..200 {
+            let r = run(&srv, &mut s, &format!("SET cold:{i} {}", "v".repeat(100)));
+            assert_eq!(r, Frame::ok());
+        }
+        let hot = (0..200)
+            .filter(|i| run(&srv, &mut s, &format!("EXISTS hot:{i}")) == Frame::Integer(1))
+            .count();
+        // New keys start with a low count, so they go first: most of the
+        // keys that were read survive a whole keyspace's worth of writes.
+        assert!(hot >= 150, "only {hot} of 200 read keys survived");
+    }
 }

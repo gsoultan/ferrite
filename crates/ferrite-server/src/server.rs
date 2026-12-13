@@ -29,6 +29,7 @@ pub struct Stats {
 
 impl Server {
     pub fn new(db: Db, settings: Settings, port: u16) -> Self {
+        db.set_policy(settings.policy());
         Server {
             db,
             settings,

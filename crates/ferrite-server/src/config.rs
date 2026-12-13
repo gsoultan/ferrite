@@ -17,7 +17,19 @@ pub struct StartupConfig {
     pub bind: String,
     pub port: u16,
     pub threads: usize,
+    pub io: Io,
     pub settings: InitialSettings,
+}
+
+/// How the cores do their socket I/O.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Io {
+    /// io_uring where the kernel allows it, otherwise `Poll`.
+    Auto,
+    /// io_uring (Linux); startup fails without it.
+    Uring,
+    /// Readiness polling: epoll on Linux, kqueue on macOS and the BSDs.
+    Poll,
 }
 
 /// Settings that `CONFIG SET` can change while running.
@@ -36,6 +48,7 @@ impl Default for StartupConfig {
             bind: "127.0.0.1".into(),
             port: DEFAULT_PORT,
             threads: std::thread::available_parallelism().map_or(1, |n| n.get()),
+            io: Io::Auto,
             settings: InitialSettings {
                 requirepass: None,
                 maxclients: 10_000,
@@ -111,6 +124,14 @@ impl StartupConfig {
                     .filter(|&n| n > 0 && n <= 1024)
                     .ok_or("threads must be between 1 and 1024")?;
             }
+            "io" => {
+                self.io = match value.to_ascii_lowercase().as_str() {
+                    "auto" => Io::Auto,
+                    "uring" | "io_uring" | "io-uring" => Io::Uring,
+                    "poll" | "epoll" | "kqueue" => Io::Poll,
+                    _ => return Err(format!("io must be auto, uring or poll, got '{value}'")),
+                };
+            }
             other => apply_setting(&mut self.settings, other, value)?,
         }
         Ok(())
@@ -145,18 +166,17 @@ pub fn apply_setting(s: &mut InitialSettings, name: &str, value: &str) -> Result
     Ok(())
 }
 
-/// Map a Redis policy name to what this version implements.
-///
-/// LRU and LFU are accepted so existing configs work, but until the own
-/// hash table lands (plan milestone M4) they evict like their `random` and
-/// `volatile-ttl` counterparts.
+/// Map a Redis policy name to the policy.
 pub fn policy_from_name(name: &str) -> Result<EvictionPolicy, String> {
     match name.to_ascii_lowercase().as_str() {
         "noeviction" => Ok(EvictionPolicy::NoEviction),
-        "allkeys-random" | "allkeys-lru" | "allkeys-lfu" => Ok(EvictionPolicy::AllKeysRandom),
-        "volatile-ttl" | "volatile-lru" | "volatile-lfu" | "volatile-random" => {
-            Ok(EvictionPolicy::VolatileTtl)
-        }
+        "allkeys-random" => Ok(EvictionPolicy::AllKeysRandom),
+        "allkeys-lru" => Ok(EvictionPolicy::AllKeysLru),
+        "allkeys-lfu" => Ok(EvictionPolicy::AllKeysLfu),
+        "volatile-random" => Ok(EvictionPolicy::VolatileRandom),
+        "volatile-lru" => Ok(EvictionPolicy::VolatileLru),
+        "volatile-lfu" => Ok(EvictionPolicy::VolatileLfu),
+        "volatile-ttl" => Ok(EvictionPolicy::VolatileTtl),
         other => Err(format!("invalid maxmemory-policy '{other}'")),
     }
 }
@@ -204,11 +224,13 @@ OPTIONS (also valid as `name value` lines in a config file):
     --bind <host[:port]>        address to listen on (default 127.0.0.1)
     --port <port>               TCP port (default {DEFAULT_PORT})
     --threads <n>               worker threads (default: number of CPUs)
+    --io <auto|uring|poll>      socket I/O: io_uring on Linux where allowed, else
+                                epoll or kqueue (default auto)
     --requirepass <password>    require AUTH before other commands
     --maxclients <n>            maximum connected clients (default 10000)
     --maxmemory <size>          memory limit, e.g. 512mb, 2gb (default 0 = none)
-    --maxmemory-policy <name>   noeviction | allkeys-random | volatile-ttl
-                                (allkeys-lru/lfu and volatile-lru/lfu/random accepted)
+    --maxmemory-policy <name>   noeviction | allkeys-lru | allkeys-lfu | allkeys-random
+                                | volatile-lru | volatile-lfu | volatile-random | volatile-ttl
     --protected-mode <yes|no>   refuse remote clients when no password is set (default yes)
     --version                   print the version
 ",

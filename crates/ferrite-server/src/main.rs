@@ -10,6 +10,8 @@ mod config;
 mod conn;
 mod core;
 mod server;
+#[cfg(target_os = "linux")]
+mod uring_core;
 
 use std::net::TcpListener;
 use std::sync::Arc;
@@ -17,7 +19,7 @@ use std::time::Duration;
 
 use ferrite_store::Db;
 
-use crate::config::{Settings, StartupConfig};
+use crate::config::{Io, Settings, StartupConfig};
 use crate::server::Server;
 
 #[cfg(test)]
@@ -67,13 +69,15 @@ fn serve(cfg: StartupConfig) -> std::io::Result<()> {
     let local = listener.local_addr()?;
     let srv = Arc::new(Server::new(Db::new(), settings, local.port()));
     let threads = cfg.threads.max(1);
+    let uring = use_uring(cfg.io)?;
     let mut cores = Vec::with_capacity(threads);
     for id in 0..threads {
-        cores.push(core::spawn(id, Arc::clone(&srv))?);
+        cores.push(core::spawn(id, Arc::clone(&srv), uring)?);
     }
     println!(
-        "ferrite {} listening on {local} ({threads} threads)",
+        "ferrite {} listening on {local} ({threads} threads, {})",
         env!("CARGO_PKG_VERSION"),
+        if uring { "io_uring" } else { POLL_NAME },
     );
     if !local.ip().is_loopback() && !srv.settings.has_password() && srv.settings.protected_mode() {
         println!(
@@ -93,6 +97,28 @@ fn serve(cfg: StartupConfig) -> std::io::Result<()> {
     ferrite_io::signals::wait_for_shutdown()?;
     println!("shutting down");
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+const POLL_NAME: &str = "epoll";
+#[cfg(not(target_os = "linux"))]
+const POLL_NAME: &str = "kqueue";
+
+/// Whether the cores use io_uring.
+fn use_uring(io: Io) -> std::io::Result<bool> {
+    #[cfg(target_os = "linux")]
+    let available = ferrite_io::uring::supported();
+    #[cfg(not(target_os = "linux"))]
+    let available = false;
+    match io {
+        Io::Poll => Ok(false),
+        Io::Auto => Ok(available),
+        Io::Uring if available => Ok(true),
+        Io::Uring => Err(std::io::Error::other(
+            "io_uring is not available (it needs Linux 6.1, and Docker's default \
+             seccomp profile blocks it); use --io auto or --io poll",
+        )),
+    }
 }
 
 /// Accept connections forever, handing each to the least busy core.

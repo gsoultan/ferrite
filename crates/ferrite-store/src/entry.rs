@@ -1,13 +1,15 @@
 //! How a key, its value and its deadline are packed into one byte string.
 //!
 //! ```text
-//! flags (1 byte) | key length (varint) | value length (varint)
-//! | deadline (8 bytes, only if flags has TTL) | key | value
+//! flags (1 byte) | access (2 bytes) | key length (varint)
+//! | value length (varint) | deadline (8 bytes, only if flags has TTL)
+//! | key | value
 //! ```
 //!
-//! A 16-byte key with a 3-byte value takes 22 bytes. Lengths are LEB128
+//! A 16-byte key with a 3-byte value takes 24 bytes. Lengths are LEB128
 //! varints, so short ones take one byte. The deadline is in clock ticks
-//! (see [`crate::clock`]); 0 means none.
+//! (see [`crate::clock`]); 0 means none. `access` records recent use for
+//! LRU and LFU eviction (see [`crate::access`]).
 
 use std::time::Instant;
 
@@ -51,9 +53,12 @@ fn get_varint(buf: &[u8]) -> Option<(usize, usize)> {
     None
 }
 
+/// Bytes before the lengths: flags and access.
+const FIXED: usize = 3;
+
 /// Header bytes for these lengths and deadline.
 pub(crate) fn header_len(key_len: usize, value_len: usize, ttl: u64) -> usize {
-    1 + varint_len(key_len) + varint_len(value_len) + if ttl == 0 { 0 } else { 8 }
+    FIXED + varint_len(key_len) + varint_len(value_len) + if ttl == 0 { 0 } else { 8 }
 }
 
 /// Total packed size.
@@ -64,11 +69,18 @@ pub(crate) fn packed_len(key_len: usize, value_len: usize, ttl: u64) -> usize {
 /// Write the header at the start of `buf` and return its length. `buf`
 /// must hold at least [`header_len`] bytes; shorter buffers get a cut
 /// header, which [`Layout::read`] then rejects.
-pub(crate) fn write_header(buf: &mut [u8], key_len: usize, value_len: usize, ttl: u64) -> usize {
-    if let Some(f) = buf.first_mut() {
-        *f = if ttl == 0 { 0 } else { TTL };
+pub(crate) fn write_header(
+    buf: &mut [u8],
+    key_len: usize,
+    value_len: usize,
+    ttl: u64,
+    access: u16,
+) -> usize {
+    if let Some(f) = buf.get_mut(..FIXED) {
+        let [a0, a1] = access.to_le_bytes();
+        f.copy_from_slice(&[if ttl == 0 { 0 } else { TTL }, a0, a1]);
     }
-    let mut at = 1;
+    let mut at = FIXED;
     at += put_varint(buf.get_mut(at..).unwrap_or_default(), key_len);
     at += put_varint(buf.get_mut(at..).unwrap_or_default(), value_len);
     if ttl != 0 {
@@ -80,6 +92,9 @@ pub(crate) fn write_header(buf: &mut [u8], key_len: usize, value_len: usize, ttl
     at
 }
 
+/// Where the access bytes sit in a packed entry.
+pub(crate) const ACCESS_AT: usize = 1;
+
 /// Where the parts of a packed entry are.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Layout {
@@ -87,6 +102,7 @@ pub(crate) struct Layout {
     pub key_len: usize,
     pub value_len: usize,
     pub ttl: u64,
+    pub access: u16,
 }
 
 impl Layout {
@@ -94,14 +110,21 @@ impl Layout {
     /// bytes than `buf` has.
     #[inline]
     pub fn read(buf: &[u8]) -> Option<Layout> {
-        let (flags, key_len, value_len, mut header) = match buf.get(..3)? {
+        let (flags, access, key_len, value_len, mut header) = match buf.get(..FIXED + 2)? {
             // Both lengths under 128: one byte each, the common case.
-            &[f, k, v] if (k | v) < 0x80 => (f, usize::from(k), usize::from(v), 3),
+            &[f, a0, a1, k, v] if (k | v) < 0x80 => (
+                f,
+                u16::from_le_bytes([a0, a1]),
+                usize::from(k),
+                usize::from(v),
+                FIXED + 2,
+            ),
             _ => {
-                let flags = *buf.first()?;
-                let (key_len, a) = get_varint(buf.get(1..)?)?;
-                let (value_len, b) = get_varint(buf.get(1 + a..)?)?;
-                (flags, key_len, value_len, 1 + a + b)
+                let fixed: [u8; FIXED] = buf.get(..FIXED)?.try_into().ok()?;
+                let (key_len, a) = get_varint(buf.get(FIXED..)?)?;
+                let (value_len, b) = get_varint(buf.get(FIXED + a..)?)?;
+                let access = u16::from_le_bytes([fixed[1], fixed[2]]);
+                (fixed[0], access, key_len, value_len, FIXED + a + b)
             }
         };
         let mut ttl = 0;
@@ -115,6 +138,7 @@ impl Layout {
             key_len,
             value_len,
             ttl,
+            access,
         };
         (l.end()? <= buf.len()).then_some(l)
     }
@@ -145,8 +169,8 @@ impl Layout {
 }
 
 /// Pack a whole entry into `buf`, which must hold [`packed_len`] bytes.
-pub(crate) fn pack(buf: &mut [u8], key: &[u8], value: &[u8], ttl: u64) {
-    let h = write_header(buf, key.len(), value.len(), ttl);
+pub(crate) fn pack(buf: &mut [u8], key: &[u8], value: &[u8], ttl: u64, access: u16) {
+    let h = write_header(buf, key.len(), value.len(), ttl, access);
     if let Some(dst) = buf.get_mut(h..h + key.len()) {
         dst.copy_from_slice(key);
     }
@@ -241,8 +265,9 @@ mod tests {
         ] {
             let len = packed_len(key.len(), value.len(), ttl);
             let mut buf = vec![0xAA; len + 5];
-            pack(&mut buf, key, value, ttl);
+            pack(&mut buf, key, value, ttl, 0xBEEF);
             let l = Layout::read(&buf).unwrap();
+            assert_eq!(l.access, 0xBEEF);
             assert_eq!(l.end(), Some(len));
             assert_eq!(l.key(&buf), key);
             assert_eq!(l.value(&buf), value);
@@ -252,6 +277,6 @@ mod tests {
                 assert_eq!(Layout::read(&buf[..cut]), None, "cut {cut}");
             }
         }
-        assert_eq!(packed_len(16, 3, 0), 22);
+        assert_eq!(packed_len(16, 3, 0), 24);
     }
 }
