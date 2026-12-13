@@ -135,6 +135,25 @@ impl Conn {
         }
     }
 
+    /// Record where this connection lives, for pub/sub delivery.
+    pub fn set_home(&mut self, home: crate::pubsub::Home) {
+        self.sess.home = Some(home);
+    }
+
+    /// Move pub/sub messages from `mb` into the output. Close if the
+    /// subscriber fell too far behind. Mail for an earlier connection in
+    /// the same slot is dropped.
+    pub fn take_mail(&mut self, mb: &crate::pubsub::Mailbox) -> Status {
+        if mb.client != self.sess.id {
+            return Status::Open;
+        }
+        if mb.drain_into(&mut self.out) {
+            Status::Open
+        } else {
+            Status::Close
+        }
+    }
+
     pub fn fd(&self) -> RawFd {
         self.socket.as_raw_fd()
     }

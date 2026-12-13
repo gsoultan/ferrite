@@ -571,3 +571,38 @@ fn no_command_runs_inside_another_clients_exec() {
         }
     });
 }
+
+#[test]
+fn published_messages_reach_subscribers_on_every_core() {
+    let server = Server::start_with(&["--threads", "4"]);
+    // Enough subscribers that they land on different cores.
+    let mut subs: Vec<Client> = (0..8).map(|_| Client::new(&server)).collect();
+    for (i, s) in subs.iter_mut().enumerate() {
+        if i % 2 == 0 {
+            assert_eq!(s.cmd("SUBSCRIBE news"), "[$subscribe,$news,:1]");
+        } else {
+            assert_eq!(s.cmd("PSUBSCRIBE n*"), "[$psubscribe,$n*,:1]");
+        }
+    }
+    let mut p = Client::new(&server);
+    for i in 0..100 {
+        assert_eq!(p.cmd(&format!("PUBLISH news m{i}")), ":8");
+    }
+    for (i, s) in subs.iter_mut().enumerate() {
+        for j in 0..100 {
+            let want = if i % 2 == 0 {
+                format!("[$message,$news,$m{j}]")
+            } else {
+                format!("[$pmessage,$n*,$news,$m{j}]")
+            };
+            assert_eq!(s.reply(), want);
+        }
+    }
+    drop(subs);
+    // Closed subscribers are gone from the registry.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while p.cmd("PUBLISH news x") != ":0" {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}

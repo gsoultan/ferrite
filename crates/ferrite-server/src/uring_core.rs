@@ -59,7 +59,9 @@ impl Slots {
         Some((idx, slot))
     }
 
-    fn insert(&mut self, conn: Conn) -> usize {
+    fn insert(&mut self, core: &Core, mut conn: Conn) -> usize {
+        let idx = self.free.last().copied().unwrap_or(self.slots.len());
+        conn.set_home(core.home(idx));
         let slot = Slot {
             conn,
             receiving: false,
@@ -68,13 +70,9 @@ impl Slots {
             dead: false,
             touched: true,
         };
-        let idx = match self.free.pop() {
-            Some(idx) => idx,
-            None => {
-                self.slots.push(None);
-                self.slots.len() - 1
-            }
-        };
+        if self.free.pop().is_none() {
+            self.slots.push(None);
+        }
         if let Some(entry) = self.slots.get_mut(idx) {
             *entry = Some(slot);
         }
@@ -164,7 +162,16 @@ pub fn run(core: Core, id: usize, mut ring: Ring) {
         if new_connections {
             for (socket, peer) in core.take_inbox() {
                 if let Some(conn) = core.admit(socket, peer, true) {
-                    slots.insert(conn);
+                    slots.insert(&core, conn);
+                }
+            }
+            for mb in core.take_mail() {
+                let Some(idx) = mb.slot() else { continue };
+                if let Some((_, slot)) = slots.get(idx as u64)
+                    && !slot.dead
+                    && slot.conn.take_mail(&mb) == Status::Close
+                {
+                    kill(slot);
                 }
             }
             ring.queue().poll_readable(wake_fd, WAKER);

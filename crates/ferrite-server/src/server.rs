@@ -1,6 +1,7 @@
 //! State shared by all connections, and the per-connection session.
 
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
@@ -8,6 +9,7 @@ use ferrite_store::{Db, Watch};
 
 use crate::config::Settings;
 use crate::gate::Gate;
+use crate::pubsub::{Home, Hub, Subscriptions};
 
 /// Everything a command handler may need that outlives one connection.
 #[derive(Debug)]
@@ -19,6 +21,8 @@ pub struct Server {
     pub port: u16,
     /// Held shared while commands run; EXEC holds it alone.
     pub gate: Gate,
+    /// Pub/sub subscriptions of every connection.
+    pub hub: Arc<Hub>,
     next_client_id: AtomicU64,
 }
 
@@ -40,6 +44,7 @@ impl Server {
             started: Instant::now(),
             port,
             gate: Gate::default(),
+            hub: Arc::default(),
             next_client_id: AtomicU64::new(1),
         }
     }
@@ -55,6 +60,8 @@ impl Server {
             multi: None,
             multi_failed: false,
             watches: Vec::new(),
+            home: None,
+            subs: None,
         }
     }
 }
@@ -73,6 +80,17 @@ pub struct Session {
     pub multi_failed: bool,
     /// Keys WATCHed for the next EXEC.
     pub watches: Vec<Watch>,
+    /// The core and slot this connection lives in, for pub/sub delivery.
+    pub home: Option<Home>,
+    /// Pub/sub subscriptions, once the connection has subscribed.
+    pub subs: Option<Subscriptions>,
+}
+
+impl Session {
+    /// Channels and patterns subscribed to.
+    pub fn subscriptions(&self) -> usize {
+        self.subs.as_ref().map_or(0, Subscriptions::count)
+    }
 }
 
 impl Session {

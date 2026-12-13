@@ -21,6 +21,7 @@ mod admin;
 mod hashes;
 mod keys;
 mod lists;
+mod pubsub;
 mod sets;
 mod strings;
 mod tx;
@@ -46,6 +47,7 @@ const WRITE: u8 = 1; // changes data
 const DENYOOM: u8 = 2; // may grow memory: refused when over maxmemory
 const NOAUTH: u8 = 4; // allowed before AUTH
 const TX: u8 = 8; // runs at once inside MULTI instead of being queued
+const SUB: u8 = 16; // allowed while subscribed (RESP2)
 
 pub struct Spec {
     pub name: &'static str,
@@ -183,6 +185,13 @@ pub static COMMANDS: &[Spec] = &[
     cmd!("zinterstore", -4, WRITE | DENYOOM, zsets::zinterstore),
     cmd!("zdiffstore", -4, WRITE | DENYOOM, zsets::zdiffstore),
     cmd!("zintercard", -3, 0, zsets::zintercard),
+    // Pub/sub
+    cmd!("subscribe", -2, SUB, direct pubsub::subscribe),
+    cmd!("psubscribe", -2, SUB, direct pubsub::psubscribe),
+    cmd!("unsubscribe", -1, SUB, direct pubsub::unsubscribe),
+    cmd!("punsubscribe", -1, SUB, direct pubsub::punsubscribe),
+    cmd!("publish", 3, 0, pubsub::publish),
+    cmd!("pubsub", -2, 0, pubsub::pubsub),
     // Transactions
     cmd!("multi", 1, TX, tx::multi),
     cmd!("exec", 1, TX, direct tx::exec),
@@ -213,7 +222,7 @@ pub static COMMANDS: &[Spec] = &[
     cmd!("flushdb", -1, WRITE, keys::flush),
     cmd!("flushall", -1, WRITE, keys::flush),
     // Connection and server
-    cmd!("ping", -1, 0, direct admin::ping),
+    cmd!("ping", -1, SUB, direct admin::ping),
     cmd!("echo", 2, 0, direct admin::echo),
     cmd!("select", 2, 0, admin::select),
     cmd!("auth", -2, NOAUTH, admin::auth),
@@ -264,6 +273,15 @@ pub fn execute(cx: &mut Ctx<'_>, args: &[&[u8]], out: &mut Vec<u8>) {
     if (spec.arity > 0 && n != spec.arity) || (spec.arity < 0 && n < -spec.arity) {
         cx.sess.multi_failed |= cx.sess.multi.is_some();
         return wrong_args(spec.name).encode(out);
+    }
+    if spec.flags & SUB == 0 && cx.sess.subscriptions() > 0 {
+        return reply::error(
+            out,
+            &format!(
+                "ERR Can't execute '{}': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context",
+                spec.name
+            ),
+        );
     }
     if spec.flags & TX == 0
         && let Some(queue) = cx.sess.multi.as_mut()

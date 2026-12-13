@@ -16,6 +16,7 @@ use ferrite_io::{Events, Poller};
 use ferrite_proto::Frame;
 
 use crate::conn::{Conn, Status};
+use crate::pubsub::{CoreMail, Home};
 use crate::server::Server;
 
 /// Token of the wake-up socket; connections use their slot index.
@@ -38,11 +39,13 @@ pub fn spawn(id: usize, srv: Arc<Server>, uring: bool) -> std::io::Result<Handle
     wake_rx.set_nonblocking(true)?;
     let inbox: Inbox = Arc::default();
     let load = Arc::new(AtomicUsize::new(0));
+    let mail = Arc::new(CoreMail::new(Some(wake.try_clone()?)));
     let core = Core {
         wake_rx,
         inbox: Arc::clone(&inbox),
         load: Arc::clone(&load),
         srv,
+        mail,
     };
     // The backend is set up on the core's own thread (io_uring wants the
     // thread that submits to be the one that made the ring); report back
@@ -89,6 +92,8 @@ pub struct Core {
     inbox: Inbox,
     load: Arc<AtomicUsize>,
     srv: Arc<Server>,
+    /// Pub/sub messages waiting for this core's connections.
+    mail: Arc<CoreMail>,
 }
 
 type Ready = std::sync::mpsc::SyncSender<std::io::Result<()>>;
@@ -176,6 +181,19 @@ impl Core {
         Some(Conn::new(socket, self.srv.new_session(peer), uring))
     }
 
+    /// Where a connection in `slot` of this core receives pub/sub mail.
+    pub fn home(&self, slot: usize) -> Home {
+        Home {
+            mail: Arc::clone(&self.mail),
+            slot,
+        }
+    }
+
+    /// Subscribers on this core with messages waiting.
+    pub fn take_mail(&self) -> Vec<Arc<crate::pubsub::Mailbox>> {
+        self.mail.take()
+    }
+
     /// Account for a connection that was admitted and is now gone.
     pub fn closed(&self) {
         self.load.fetch_sub(1, Ordering::Relaxed);
@@ -233,6 +251,7 @@ impl PollCore {
         // Buffers shared by every connection on this core.
         let mut scratch = crate::conn::Scratch::new(true);
         let mut slow = SlowWakes::new();
+        let mut mailed: Vec<usize> = Vec::new();
         loop {
             if let Err(e) = self.poller.wait(&mut events, None) {
                 eprintln!("core {id}: poll failed: {e}");
@@ -248,6 +267,17 @@ impl PollCore {
                 if ev.token == WAKER {
                     for (socket, peer) in self.core.take_inbox() {
                         self.add(socket, peer);
+                    }
+                    for mb in self.core.take_mail() {
+                        let Some(slot) = mb.slot() else { continue };
+                        let Some(Some(conn)) = self.conns.get_mut(slot) else {
+                            continue;
+                        };
+                        if conn.take_mail(&mb) == Status::Close {
+                            self.close(slot);
+                        } else {
+                            mailed.push(slot);
+                        }
                     }
                     continue;
                 }
@@ -272,13 +302,20 @@ impl PollCore {
                     self.close(ev.token);
                 }
             }
+            for slot in mailed.drain(..) {
+                if let Some(Some(conn)) = self.conns.get_mut(slot)
+                    && conn.finish_wake() == Status::Close
+                {
+                    self.close(slot);
+                }
+            }
             // Every client on this core waited while this wake-up ran.
             slow.check(id, woke, ready.len());
         }
     }
 
     fn add(&mut self, socket: TcpStream, peer: SocketAddr) {
-        let Some(conn) = self.core.admit(socket, peer, false) else {
+        let Some(mut conn) = self.core.admit(socket, peer, false) else {
             return;
         };
         let slot = match self.free.pop() {
@@ -288,6 +325,7 @@ impl PollCore {
                 self.conns.len() - 1
             }
         };
+        conn.set_home(self.core.home(slot));
         if self.poller.register(conn.fd(), slot).is_err() {
             self.free.push(slot);
             self.core.not_set_up();

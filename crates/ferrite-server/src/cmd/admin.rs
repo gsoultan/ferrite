@@ -9,7 +9,13 @@ use ferrite_store::glob;
 use super::{COMMANDS, Ctx, is, not_integer, parse_i64, shorten, syntax_error, wrong_args};
 use crate::config::apply_setting;
 
-pub fn ping(_cx: &mut Ctx<'_>, a: &[&[u8]], out: &mut Vec<u8>) {
+pub fn ping(cx: &mut Ctx<'_>, a: &[&[u8]], out: &mut Vec<u8>) {
+    if cx.sess.subscriptions() > 0 {
+        // Subscribed clients get PING back in the shape of a message.
+        reply::array_len(out, 2);
+        reply::bulk(out, b"pong");
+        return reply::bulk(out, a.get(1).copied().unwrap_or_default());
+    }
     match a {
         [_] => reply::simple(out, "PONG"),
         [_, msg] => reply::bulk(out, msg),

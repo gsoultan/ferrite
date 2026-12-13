@@ -10,6 +10,7 @@ mod config;
 mod conn;
 mod core;
 mod gate;
+mod pubsub;
 mod server;
 #[cfg(target_os = "linux")]
 mod uring_core;
