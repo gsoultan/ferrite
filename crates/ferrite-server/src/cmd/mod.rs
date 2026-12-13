@@ -8,10 +8,10 @@
 //! Adding a command is one handler function plus one row in [`COMMANDS`].
 
 use std::collections::HashMap;
-use std::fmt::Write as _;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+pub use ferrite_proto::fmt::write_double;
 use ferrite_proto::{Frame, reply};
 use ferrite_store::KeyHashBuilder;
 
@@ -280,7 +280,7 @@ pub fn execute(cx: &mut Ctx<'_>, args: &[&[u8]], out: &mut Vec<u8>) {
         cx.sess.multi_failed |= cx.sess.multi.is_some();
         return wrong_args(spec.name).encode(out);
     }
-    if spec.flags & SUB == 0 && cx.sess.subscriptions() > 0 {
+    if spec.flags & SUB == 0 && !cx.sess.resp3 && cx.sess.subscriptions() > 0 {
         return reply::error(
             out,
             &format!(
@@ -309,7 +309,10 @@ pub fn execute(cx: &mut Ctx<'_>, args: &[&[u8]], out: &mut Vec<u8>) {
 
 fn run(cx: &mut Ctx<'_>, spec: &Spec, args: &[&[u8]], out: &mut Vec<u8>) {
     match spec.handler {
-        Handler::Frame(f) => f(cx, args).encode(out),
+        Handler::Frame(f) => {
+            let frame = f(cx, args);
+            frame.encode_as(out, cx.sess.resp3);
+        }
         Handler::Direct(f) => f(cx, args, out),
     }
 }
@@ -423,79 +426,32 @@ pub fn bulks<B: AsRef<[u8]>>(items: impl IntoIterator<Item = B>) -> Frame {
     )
 }
 
-/// A score or other double as Redis writes it: the shortest text that
-/// reads back as the same number, `inf` / `-inf`, and C's `%g` exponent
-/// form (`1e+20`) for very large or small magnitudes.
-pub fn write_double(w: &mut impl std::fmt::Write, f: f64) -> std::fmt::Result {
-    if f.is_infinite() {
-        return w.write_str(if f > 0.0 { "inf" } else { "-inf" });
-    }
-    let exp = if f == 0.0 {
-        0.0
-    } else {
-        f.abs().log10().floor()
-    };
-    if (-5.0..17.0).contains(&exp) {
-        return write!(w, "{f}");
-    }
-    let mut sci = Stack::default();
-    write!(sci, "{f:e}")?;
-    let text = sci.as_str();
-    match text.split_once('e') {
-        Some((m, e)) => {
-            let (sign, digits) = e.strip_prefix('-').map_or(("+", e), |d| ("-", d));
-            write!(w, "{m}e{sign}{digits:0>2}")
-        }
-        None => w.write_str(text),
-    }
-}
-
 pub fn fmt_double(f: f64) -> String {
     let mut s = String::new();
     let _ = write_double(&mut s, f);
     s
 }
 
-/// Write a double as a bulk string, formatted on the stack.
-pub fn push_double(out: &mut Vec<u8>, f: f64) {
-    let mut buf = Stack::default();
-    let _ = write_double(&mut buf, f);
-    reply::bulk(out, buf.as_str().as_bytes());
-}
-
-/// A small text buffer on the stack (doubles need at most 25 bytes).
-pub struct Stack {
-    buf: [u8; 48],
-    len: usize,
-}
-
-impl Default for Stack {
-    fn default() -> Self {
-        Stack {
-            buf: [0; 48],
-            len: 0,
-        }
+/// Write a double: a bulk string in RESP2, a double in RESP3.
+pub fn push_double(out: &mut Vec<u8>, f: f64, resp3: bool) {
+    if resp3 {
+        reply::double3(out, f);
+    } else {
+        reply::double(out, f);
     }
 }
 
-impl Stack {
-    pub fn as_str(&self) -> &str {
-        std::str::from_utf8(self.buf.get(..self.len).unwrap_or_default()).unwrap_or_default()
-    }
-}
-
-impl std::fmt::Write for Stack {
-    fn write_str(&mut self, s: &str) -> std::fmt::Result {
-        let end = self.len + s.len();
-        let dst = self.buf.get_mut(self.len..end).ok_or(std::fmt::Error)?;
-        dst.copy_from_slice(s.as_bytes());
-        self.len = end;
-        Ok(())
+/// Write a null reply in the client's protocol.
+pub fn null(cx: &Ctx<'_>, out: &mut Vec<u8>) {
+    if cx.sess.resp3 {
+        reply::null3(out);
+    } else {
+        reply::null(out);
     }
 }
 
 pub fn double(f: f64) -> Frame {
-    Frame::Bulk(fmt_double(f).into_bytes())
+    Frame::Double(f)
 }
 
 /// Parse a score: a float, `inf`, `+inf` or `-inf`; never NaN.

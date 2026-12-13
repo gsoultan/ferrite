@@ -10,17 +10,23 @@ use crate::pubsub::{Mailbox, Subscriptions};
 /// This connection's subscriptions, created on first use.
 fn subs<'a>(cx: &'a mut Ctx<'_>) -> &'a mut Subscriptions {
     let (hub, id, home) = (&cx.srv.hub, cx.sess.id, cx.sess.home.clone());
+    let resp3 = cx.sess.resp3;
     cx.sess.subs.get_or_insert_with(|| {
-        Subscriptions::new(Arc::clone(hub), Arc::new(Mailbox::new(id, home)))
+        Subscriptions::new(Arc::clone(hub), Arc::new(Mailbox::new(id, home, resp3)))
     })
 }
 
-/// One confirmation: `[kind, name or nil, count]`.
-fn confirm(out: &mut Vec<u8>, kind: &[u8], name: Option<&[u8]>, count: usize) {
-    reply::array_len(out, 3);
+/// One confirmation: `[kind, name or nil, count]`, a push in RESP3.
+fn confirm(out: &mut Vec<u8>, resp3: bool, kind: &[u8], name: Option<&[u8]>, count: usize) {
+    if resp3 {
+        reply::push_len(out, 3);
+    } else {
+        reply::array_len(out, 3);
+    }
     reply::bulk(out, kind);
     match name {
         Some(n) => reply::bulk(out, n),
+        None if resp3 => reply::null3(out),
         None => reply::null(out),
     }
     reply::int(out, i64::try_from(count).unwrap_or(i64::MAX));
@@ -34,6 +40,7 @@ enum What {
 
 fn subscribe_with(cx: &mut Ctx<'_>, a: &[&[u8]], what: What, out: &mut Vec<u8>) {
     let names = a.get(1..).unwrap_or_default();
+    let resp3 = cx.sess.resp3;
     let s = subs(cx);
     for name in names {
         let kind: &[u8] = match what {
@@ -46,7 +53,7 @@ fn subscribe_with(cx: &mut Ctx<'_>, a: &[&[u8]], what: What, out: &mut Vec<u8>) 
                 b"psubscribe"
             }
         };
-        confirm(out, kind, Some(name), s.count());
+        confirm(out, resp3, kind, Some(name), s.count());
     }
 }
 
@@ -55,6 +62,7 @@ fn unsubscribe_with(cx: &mut Ctx<'_>, a: &[&[u8]], what: What, out: &mut Vec<u8>
         What::Channel => b"unsubscribe",
         What::Pattern => b"punsubscribe",
     };
+    let resp3 = cx.sess.resp3;
     let s = subs(cx);
     let names: Vec<Vec<u8>> = match a.get(1..) {
         Some(n) if !n.is_empty() => n.iter().map(|x| x.to_vec()).collect(),
@@ -65,14 +73,14 @@ fn unsubscribe_with(cx: &mut Ctx<'_>, a: &[&[u8]], what: What, out: &mut Vec<u8>
         },
     };
     if names.is_empty() {
-        confirm(out, kind, None, s.count());
+        confirm(out, resp3, kind, None, s.count());
     }
     for name in &names {
         match what {
             What::Channel => s.unsubscribe(name),
             What::Pattern => s.punsubscribe(name),
         }
-        confirm(out, kind, Some(name), s.count());
+        confirm(out, resp3, kind, Some(name), s.count());
     }
     if s.count() == 0 {
         cx.sess.subs = None;

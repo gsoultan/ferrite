@@ -24,14 +24,15 @@ fn not_range_lex() -> Frame {
 type Item = (Vec<u8>, f64);
 
 fn reply(items: Vec<Item>, with_scores: bool) -> Frame {
-    let mut out = Vec::with_capacity(items.len() * if with_scores { 2 } else { 1 });
-    for (m, s) in items {
-        out.push(Frame::Bulk(m));
-        if with_scores {
-            out.push(double(s));
-        }
+    if with_scores {
+        return Frame::Pairs(
+            items
+                .into_iter()
+                .map(|(m, s)| (Frame::Bulk(m), double(s)))
+                .collect(),
+        );
     }
-    Frame::Array(out)
+    Frame::Array(items.into_iter().map(|(m, _)| Frame::Bulk(m)).collect())
 }
 
 // ------------------------------------------------------------------ ZADD
@@ -441,13 +442,18 @@ fn range_with(cx: &mut Ctx<'_>, a: &[&[u8]], kind: u8, rev: bool, modern: bool, 
         Ok(q) => q,
         Err(e) => return e.encode(out),
     };
+    let resp3 = cx.sess.resp3;
     let done = cx.srv.db.lock(key).view::<ZSetObj, _>(key, |z| {
         let items = select(z, &q);
-        reply::array_len(out, items.len() * if with_scores { 2 } else { 1 });
+        let pairs = with_scores && resp3;
+        reply::array_len(out, items.len() * if with_scores && !resp3 { 2 } else { 1 });
         for (m, s) in items {
+            if pairs {
+                reply::array_len(out, 2);
+            }
             reply::bulk(out, m);
             if with_scores {
-                super::push_double(out, s);
+                super::push_double(out, s, resp3);
             }
         }
     });
@@ -614,7 +620,17 @@ fn pop_with(cx: &mut Ctx<'_>, a: &[&[u8]], max: bool) -> Frame {
         }
         take
     }));
-    reply(popped.unwrap_or_default(), true)
+    let popped = popped.unwrap_or_default();
+    if a.len() == 2 {
+        // Without a count: one flat member-score array, in RESP3 too.
+        return Frame::Array(
+            popped
+                .into_iter()
+                .flat_map(|(m, s)| [Frame::Bulk(m), double(s)])
+                .collect(),
+        );
+    }
+    reply(popped, true)
 }
 
 pub fn zpopmin(cx: &mut Ctx<'_>, a: &[&[u8]]) -> Frame {

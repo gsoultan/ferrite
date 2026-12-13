@@ -58,11 +58,11 @@ pub fn hget(cx: &mut Ctx<'_>, a: &[&[u8]], out: &mut Vec<u8>) {
         .lock(key)
         .view::<HashObj, _>(key, |h| match h.get(field) {
             Some(v) => reply::bulk(out, v),
-            None => reply::null(out),
+            None => super::null(cx, out),
         });
     match done {
         Ok(Some(())) => {}
-        Ok(None) => reply::null(out),
+        Ok(None) => super::null(cx, out),
         Err(_) => reply::error(out, super::WRONGTYPE),
     }
 }
@@ -93,9 +93,17 @@ fn all(cx: &mut Ctx<'_>, a: &[&[u8]], part: Part, out: &mut Vec<u8>) {
     let [_, key] = a else {
         return syntax_error().encode(out);
     };
+    let resp3 = cx.sess.resp3;
     let done = cx.srv.db.lock(key).view::<HashObj, _>(key, |h| {
-        let per = if matches!(part, Part::Both) { 2 } else { 1 };
-        reply::array_len(out, h.len() * per);
+        if matches!(part, Part::Both) {
+            if resp3 {
+                reply::map_len(out, h.len());
+            } else {
+                reply::array_len(out, h.len() * 2);
+            }
+        } else {
+            reply::array_len(out, h.len());
+        }
         for (f, v) in h.iter() {
             if !matches!(part, Part::Values) {
                 reply::bulk(out, f);
@@ -107,6 +115,7 @@ fn all(cx: &mut Ctx<'_>, a: &[&[u8]], part: Part, out: &mut Vec<u8>) {
     });
     match done {
         Ok(Some(())) => {}
+        Ok(None) if resp3 && matches!(part, Part::Both) => reply::map_len(out, 0),
         Ok(None) => reply::array_len(out, 0),
         Err(_) => reply::error(out, super::WRONGTYPE),
     }
@@ -251,14 +260,15 @@ pub fn hrandfield(cx: &mut Ctx<'_>, a: &[&[u8]]) -> Frame {
             .next()
             .map_or(Frame::Null, |(f, _)| Frame::Bulk(f));
     }
-    let mut out = Vec::new();
-    for (f, v) in picked {
-        out.push(Frame::Bulk(f));
-        if with_values {
-            out.push(Frame::Bulk(v));
-        }
+    if with_values {
+        return Frame::Pairs(
+            picked
+                .into_iter()
+                .map(|(f, v)| (Frame::Bulk(f), Frame::Bulk(v)))
+                .collect(),
+        );
     }
-    Frame::Array(out)
+    Frame::Array(picked.into_iter().map(|(f, _)| Frame::Bulk(f)).collect())
 }
 
 /// HSCAN key cursor [MATCH pattern] [COUNT n] [NOVALUES]: returns every

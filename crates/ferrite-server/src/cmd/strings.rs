@@ -35,7 +35,7 @@ pub fn get(cx: &mut Ctx<'_>, a: &[&[u8]], out: &mut Vec<u8>) {
     // Copy the value straight from the store into the output buffer.
     match cx.srv.db.lock(key).get_string(key) {
         Ok(Some(e)) => reply::bulk(out, e.value()),
-        Ok(None) => reply::null(out),
+        Ok(None) => super::null(cx, out),
         Err(_) => reply::error(out, WRONGTYPE),
     }
 }
@@ -262,7 +262,7 @@ pub fn mget(cx: &mut Ctx<'_>, a: &[&[u8]], out: &mut Vec<u8>) {
     for k in keys {
         match cx.srv.db.lock(k).get_string(k) {
             Ok(Some(e)) => reply::bulk(out, e.value()),
-            _ => reply::null(out),
+            _ => super::null(cx, out),
         }
     }
 }

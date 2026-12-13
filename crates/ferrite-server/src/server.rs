@@ -86,6 +86,7 @@ impl Server {
             home: None,
             subs: None,
             replaying: false,
+            resp3: false,
         }
     }
 }
@@ -110,6 +111,8 @@ pub struct Session {
     pub subs: Option<Subscriptions>,
     /// Replaying the append-only log at startup: writes are not logged.
     pub replaying: bool,
+    /// Replies in RESP3 (after HELLO 3) instead of RESP2.
+    pub resp3: bool,
 }
 
 impl Session {

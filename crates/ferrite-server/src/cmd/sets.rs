@@ -33,14 +33,20 @@ pub fn smembers(cx: &mut Ctx<'_>, a: &[&[u8]], out: &mut Vec<u8>) {
     let [_, key] = a else {
         return syntax_error().encode(out);
     };
+    let resp3 = cx.sess.resp3;
     let done = cx.srv.db.lock(key).view::<SetObj, _>(key, |s| {
-        reply::array_len(out, s.len());
+        if resp3 {
+            reply::set_len(out, s.len());
+        } else {
+            reply::array_len(out, s.len());
+        }
         for m in s.iter() {
             reply::bulk(out, m);
         }
     });
     match done {
         Ok(Some(())) => {}
+        Ok(None) if resp3 => reply::set_len(out, 0),
         Ok(None) => reply::array_len(out, 0),
         Err(_) => reply::error(out, super::WRONGTYPE),
     }
@@ -224,7 +230,7 @@ fn combine(
 
 fn read_op(cx: &mut Ctx<'_>, a: &[&[u8]], op: Op) -> Frame {
     match combine(cx, a.get(1..).unwrap_or_default(), op, None) {
-        Ok(v) => bulks(v),
+        Ok(v) => Frame::Set(v.into_iter().map(Frame::Bulk).collect()),
         Err(e) => e,
     }
 }

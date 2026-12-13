@@ -1,4 +1,5 @@
-//! RESP2 (REdis Serialization Protocol) parsing and encoding.
+//! RESP (REdis Serialization Protocol) parsing, and encoding of replies
+//! in RESP2 or RESP3.
 //!
 //! Clients send commands as arrays of bulk strings, e.g. `SET k v` is
 //! `*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n`. Inline commands
@@ -16,6 +17,15 @@ pub enum Frame {
     Null,
     NullArray,
     Array(Vec<Frame>),
+    /// Key-value pairs: a map in RESP3, a flat array in RESP2.
+    Map(Vec<(Frame, Frame)>),
+    /// Unordered members: a set in RESP3, an array in RESP2.
+    Set(Vec<Frame>),
+    /// A double in RESP3, a bulk string in RESP2.
+    Double(f64),
+    /// Pairs such as members with scores: one flat array in RESP2, an
+    /// array of two-item arrays in RESP3.
+    Pairs(Vec<(Frame, Frame)>),
 }
 
 impl Frame {
@@ -40,12 +50,122 @@ impl Frame {
             Frame::Bulk(b) => reply::bulk(out, b),
             Frame::Null => reply::null(out),
             Frame::NullArray => out.extend_from_slice(b"*-1\r\n"),
-            Frame::Array(items) => {
+            Frame::Array(items) | Frame::Set(items) => {
                 reply::array_len(out, items.len());
                 for item in items {
                     item.encode(out);
                 }
             }
+            Frame::Map(pairs) | Frame::Pairs(pairs) => {
+                reply::array_len(out, pairs.len() * 2);
+                for (k, v) in pairs {
+                    k.encode(out);
+                    v.encode(out);
+                }
+            }
+            Frame::Double(f) => reply::double(out, *f),
+        }
+    }
+
+    /// Append the wire encoding of this frame to `out`, in RESP3 if `resp3`.
+    pub fn encode_as(&self, out: &mut Vec<u8>, resp3: bool) {
+        if !resp3 {
+            return self.encode(out);
+        }
+        match self {
+            Frame::Null | Frame::NullArray => reply::null3(out),
+            Frame::Array(items) => {
+                reply::array_len(out, items.len());
+                for item in items {
+                    item.encode_as(out, true);
+                }
+            }
+            Frame::Set(items) => {
+                reply::set_len(out, items.len());
+                for item in items {
+                    item.encode_as(out, true);
+                }
+            }
+            Frame::Map(pairs) => {
+                reply::map_len(out, pairs.len());
+                for (k, v) in pairs {
+                    k.encode_as(out, true);
+                    v.encode_as(out, true);
+                }
+            }
+            Frame::Pairs(pairs) => {
+                reply::array_len(out, pairs.len());
+                for (k, v) in pairs {
+                    reply::array_len(out, 2);
+                    k.encode_as(out, true);
+                    v.encode_as(out, true);
+                }
+            }
+            Frame::Double(f) => reply::double3(out, *f),
+            _ => self.encode(out),
+        }
+    }
+}
+
+/// Number formatting shared by replies.
+pub mod fmt {
+    use std::fmt::Write as _;
+
+    /// A score or other double as Redis writes it: the shortest text that
+    /// reads back as the same number, `inf` / `-inf`, and C's `%g` exponent
+    /// form (`1e+20`) for very large or small magnitudes.
+    pub fn write_double(w: &mut impl std::fmt::Write, f: f64) -> std::fmt::Result {
+        if f.is_infinite() {
+            return w.write_str(if f > 0.0 { "inf" } else { "-inf" });
+        }
+        let exp = if f == 0.0 {
+            0.0
+        } else {
+            f.abs().log10().floor()
+        };
+        if (-5.0..17.0).contains(&exp) {
+            return write!(w, "{f}");
+        }
+        let mut sci = Stack::default();
+        write!(sci, "{f:e}")?;
+        let text = sci.as_str();
+        match text.split_once('e') {
+            Some((m, e)) => {
+                let (sign, digits) = e.strip_prefix('-').map_or(("+", e), |d| ("-", d));
+                write!(w, "{m}e{sign}{digits:0>2}")
+            }
+            None => w.write_str(text),
+        }
+    }
+
+    /// A small text buffer on the stack (doubles need at most 25 bytes).
+    pub struct Stack {
+        buf: [u8; 48],
+        len: usize,
+    }
+
+    impl Default for Stack {
+        fn default() -> Self {
+            Stack {
+                buf: [0; 48],
+                len: 0,
+            }
+        }
+    }
+
+    impl Stack {
+        pub fn as_str(&self) -> &str {
+            std::str::from_utf8(self.buf.get(..self.len).unwrap_or_default()).unwrap_or_default()
+        }
+    }
+
+    impl std::fmt::Write for Stack {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            let end = self.len + s.len();
+            let dst = self.buf.get_mut(self.len..end).ok_or(std::fmt::Error)?;
+            dst.copy_from_slice(s.as_bytes());
+            self.len = end;
+            Ok(())
         }
     }
 }
@@ -113,7 +233,47 @@ pub mod reply {
     }
 
     pub fn array_len(out: &mut Vec<u8>, n: usize) {
-        out.push(b'*');
+        header(out, b'*', n);
+    }
+
+    /// RESP3 null.
+    pub fn null3(out: &mut Vec<u8>) {
+        out.extend_from_slice(b"_\r\n");
+    }
+
+    /// RESP3 map header: `n` key-value pairs follow.
+    pub fn map_len(out: &mut Vec<u8>, n: usize) {
+        header(out, b'%', n);
+    }
+
+    /// RESP3 set header.
+    pub fn set_len(out: &mut Vec<u8>, n: usize) {
+        header(out, b'~', n);
+    }
+
+    /// RESP3 push header (out-of-band data such as pub/sub messages).
+    pub fn push_len(out: &mut Vec<u8>, n: usize) {
+        header(out, b'>', n);
+    }
+
+    /// A double as a RESP2 bulk string.
+    pub fn double(out: &mut Vec<u8>, f: f64) {
+        let mut buf = super::fmt::Stack::default();
+        let _ = super::fmt::write_double(&mut buf, f);
+        bulk(out, buf.as_str().as_bytes());
+    }
+
+    /// A RESP3 double.
+    pub fn double3(out: &mut Vec<u8>, f: f64) {
+        let mut buf = super::fmt::Stack::default();
+        let _ = super::fmt::write_double(&mut buf, f);
+        out.push(b',');
+        out.extend_from_slice(buf.as_str().as_bytes());
+        out.extend_from_slice(b"\r\n");
+    }
+
+    fn header(out: &mut Vec<u8>, kind: u8, n: usize) {
+        out.push(kind);
         push_u64(out, n as u64);
         out.extend_from_slice(b"\r\n");
     }

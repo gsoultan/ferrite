@@ -64,17 +64,24 @@ pub struct Mailbox {
     buf: Mutex<Vec<u8>>,
     queued: AtomicBool,
     overflow: AtomicBool,
+    /// Messages go out as RESP3 pushes instead of RESP2 arrays.
+    resp3: AtomicBool,
 }
 
 impl Mailbox {
-    pub fn new(client: u64, home: Option<Home>) -> Self {
+    pub fn new(client: u64, home: Option<Home>, resp3: bool) -> Self {
         Mailbox {
             client,
             home,
             buf: Mutex::default(),
             queued: AtomicBool::new(false),
             overflow: AtomicBool::new(false),
+            resp3: AtomicBool::new(resp3),
         }
+    }
+
+    pub fn set_resp3(&self, on: bool) {
+        self.resp3.store(on, Ordering::Relaxed);
     }
 
     pub fn slot(&self) -> Option<usize> {
@@ -111,7 +118,14 @@ impl Hub {
             if buf.len() + msg.len() > MAILBOX_LIMIT {
                 mb.overflow.store(true, Ordering::Relaxed);
             } else {
+                let start = buf.len();
                 buf.extend_from_slice(msg);
+                // The same frame, as a push: only the first byte differs.
+                if mb.resp3.load(Ordering::Relaxed)
+                    && let Some(first) = buf.get_mut(start)
+                {
+                    *first = b'>';
+                }
             }
         }
         if !mb.queued.swap(true, Ordering::AcqRel)
@@ -228,6 +242,10 @@ impl Subscriptions {
         self.channels.len() + self.patterns.len()
     }
 
+    pub fn mailbox(&self) -> &Mailbox {
+        &self.mailbox
+    }
+
     pub fn channels(&self) -> Vec<Vec<u8>> {
         self.channels.clone()
     }
@@ -288,7 +306,7 @@ mod tests {
             mail: Arc::clone(&mail),
             slot: 7,
         };
-        let mb = Arc::new(Mailbox::new(1, Some(home)));
+        let mb = Arc::new(Mailbox::new(1, Some(home), false));
         let mut subs = Subscriptions::new(Arc::clone(&hub), Arc::clone(&mb));
         subs.subscribe(b"news");
         subs.subscribe(b"news");
@@ -316,7 +334,7 @@ mod tests {
     #[test]
     fn a_subscriber_that_falls_behind_is_flagged() {
         let hub = Arc::new(Hub::default());
-        let mb = Arc::new(Mailbox::new(1, None));
+        let mb = Arc::new(Mailbox::new(1, None, false));
         let mut subs = Subscriptions::new(Arc::clone(&hub), Arc::clone(&mb));
         subs.subscribe(b"c");
         let big = vec![b'x'; 1024 * 1024];

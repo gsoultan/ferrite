@@ -497,13 +497,27 @@ impl Client {
                 format!("${}", String::from_utf8_lossy(&buf[..n]))
             }
             "*" if rest == "-1" => "nil".into(),
-            "*" => {
+            "*" => format!("[{}]", self.items(rest)),
+            // RESP3
+            "_" => "nil".into(),
+            "," => line.to_string(),
+            "~" => format!("~[{}]", self.items(rest)),
+            ">" => format!(">[{}]", self.items(rest)),
+            "%" => {
                 let n: usize = rest.parse().unwrap();
-                let items: Vec<String> = (0..n).map(|_| self.reply()).collect();
-                format!("[{}]", items.join(","))
+                let pairs: Vec<String> = (0..n)
+                    .map(|_| format!("{}:{}", self.reply(), self.reply()))
+                    .collect();
+                format!("{{{}}}", pairs.join(","))
             }
             _ => panic!("unexpected reply {line:?}"),
         }
+    }
+
+    fn items(&mut self, count: &str) -> String {
+        let n: usize = count.parse().unwrap();
+        let items: Vec<String> = (0..n).map(|_| self.reply()).collect();
+        items.join(",")
     }
 }
 
@@ -779,4 +793,48 @@ fn a_damaged_append_only_log_stops_the_start() {
         .unwrap();
     assert!(err.contains("damaged"), "{err}");
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn resp3_after_hello_3() {
+    let server = Server::start();
+    let mut c = Client::new(&server);
+    assert_eq!(c.cmd("GET missing"), "nil");
+    let hello = c.cmd("HELLO 3");
+    assert!(hello.starts_with("{$server:$ferrite,"), "{hello}");
+    assert!(hello.contains("$proto::3"), "{hello}");
+    for (line, want) in [
+        ("GET missing", "nil"),
+        ("MGET missing", "[nil]"),
+        ("HSET h f v", ":1"),
+        ("HGETALL h", "{$f:$v}"),
+        ("HGETALL nothing", "{}"),
+        ("SADD s a", ":1"),
+        ("SMEMBERS s", "~[$a]"),
+        ("SINTER s", "~[$a]"),
+        ("ZADD z 1.5 a 2 b", ":2"),
+        ("ZSCORE z a", ",1.5"),
+        ("ZINCRBY z 1 b", ",3"),
+        ("ZRANGE z 0 -1 WITHSCORES", "[[$a,,1.5],[$b,,3]]"),
+        ("ZRANGE z 0 -1", "[$a,$b]"),
+        ("ZPOPMIN z", "[$a,,1.5]"),
+        ("ZPOPMAX z 5", "[[$b,,3]]"),
+        ("HRANDFIELD h 1 WITHVALUES", "[[$f,$v]]"),
+        ("CONFIG GET maxmemory", "{$maxmemory:$0}"),
+        ("INCRBYFLOAT f 1.5", "$1.5"),
+    ] {
+        assert_eq!(c.cmd(line), want, "{line}");
+    }
+    // Pub/sub messages are pushes, and other commands still work.
+    assert_eq!(c.cmd("SUBSCRIBE ch"), ">[$subscribe,$ch,:1]");
+    assert_eq!(c.cmd("GET missing"), "nil");
+    assert_eq!(c.cmd("PING"), "+PONG");
+    let mut p = Client::new(&server);
+    assert_eq!(p.cmd("PUBLISH ch hi"), ":1");
+    assert_eq!(c.reply(), ">[$message,$ch,$hi]");
+    // Back to RESP2.
+    assert!(c.cmd("HELLO 2").starts_with("[$server,$ferrite,"));
+    assert_eq!(p.cmd("PUBLISH ch again"), ":1");
+    assert_eq!(c.reply(), "[$message,$ch,$again]");
+    assert!(c.cmd("GET x").starts_with("-ERR Can't execute 'get'"));
 }

@@ -10,7 +10,7 @@ use super::{COMMANDS, Ctx, is, not_integer, parse_i64, shorten, syntax_error, wr
 use crate::config::apply_setting;
 
 pub fn ping(cx: &mut Ctx<'_>, a: &[&[u8]], out: &mut Vec<u8>) {
-    if cx.sess.subscriptions() > 0 {
+    if !cx.sess.resp3 && cx.sess.subscriptions() > 0 {
         // Subscribed clients get PING back in the shape of a message.
         reply::array_len(out, 2);
         reply::bulk(out, b"pong");
@@ -78,9 +78,10 @@ pub fn auth(cx: &mut Ctx<'_>, a: &[&[u8]]) -> Frame {
 /// Only RESP2 is supported for now.
 pub fn hello(cx: &mut Ctx<'_>, a: &[&[u8]]) -> Frame {
     let mut rest = a.get(1..).unwrap_or_default();
+    let mut proto = None;
     if let Some((ver, tail)) = rest.split_first() {
         match parse_i64(ver) {
-            Some(2) => {}
+            Some(n @ (2 | 3)) => proto = Some(n == 3),
             Some(_) => return Frame::err("NOPROTO unsupported protocol version"),
             None => return Frame::err("ERR Protocol version is not an integer or out of range"),
         }
@@ -107,22 +108,28 @@ pub fn hello(cx: &mut Ctx<'_>, a: &[&[u8]]) -> Frame {
             "NOAUTH HELLO must be called with the client already authenticated, otherwise the HELLO <proto> AUTH <user> <pass> option can be used to authenticate the client and select the RESP protocol version at the same time",
         );
     }
+    // The reply below already uses the new protocol.
+    if let Some(resp3) = proto {
+        cx.sess.resp3 = resp3;
+        if let Some(subs) = &cx.sess.subs {
+            subs.mailbox().set_resp3(resp3);
+        }
+    }
     let s = |v: &str| Frame::Bulk(v.as_bytes().to_vec());
-    Frame::Array(vec![
-        s("server"),
-        s("ferrite"),
-        s("version"),
-        s(env!("CARGO_PKG_VERSION")),
-        s("proto"),
-        Frame::Integer(2),
-        s("id"),
-        Frame::Integer(i64::try_from(cx.sess.id).unwrap_or(i64::MAX)),
-        s("mode"),
-        s("standalone"),
-        s("role"),
-        s("master"),
-        s("modules"),
-        Frame::Array(vec![]),
+    Frame::Map(vec![
+        (s("server"), s("ferrite")),
+        (s("version"), s(env!("CARGO_PKG_VERSION"))),
+        (
+            s("proto"),
+            Frame::Integer(if cx.sess.resp3 { 3 } else { 2 }),
+        ),
+        (
+            s("id"),
+            Frame::Integer(i64::try_from(cx.sess.id).unwrap_or(i64::MAX)),
+        ),
+        (s("mode"), s("standalone")),
+        (s("role"), s("master")),
+        (s("modules"), Frame::Array(vec![])),
     ])
 }
 
@@ -263,11 +270,13 @@ pub fn config(cx: &mut Ctx<'_>, a: &[&[u8]]) -> Frame {
                 .iter()
                 .any(|p| glob::matches(&p.to_ascii_lowercase(), name.as_bytes()))
             {
-                out.push(Frame::Bulk(name.as_bytes().to_vec()));
-                out.push(Frame::Bulk(value.into_bytes()));
+                out.push((
+                    Frame::Bulk(name.as_bytes().to_vec()),
+                    Frame::Bulk(value.into_bytes()),
+                ));
             }
         }
-        Frame::Array(out)
+        Frame::Map(out)
     } else if is(sub, "SET") {
         if args.is_empty() || args.len() % 2 != 0 {
             return wrong_args("config|set");
@@ -432,7 +441,7 @@ mod tests {
             Frame::Bulk(b"app".to_vec())
         );
         assert!(
-            matches!(run(&srv, &mut s, "HELLO 3"), Frame::Error(e) if e.starts_with("NOPROTO"))
+            matches!(run(&srv, &mut s, "HELLO 4"), Frame::Error(e) if e.starts_with("NOPROTO"))
         );
         assert!(matches!(run(&srv, &mut s, "HELLO 2"), Frame::Array(_)));
         let Frame::Bulk(info) = run(&srv, &mut s, "INFO") else {

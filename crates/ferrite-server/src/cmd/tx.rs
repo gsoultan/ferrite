@@ -29,6 +29,9 @@ pub fn exec(cx: &mut Ctx<'_>, _a: &[&[u8]], out: &mut Vec<u8>) {
     let srv = cx.srv;
     srv.gate.exclusive(|| {
         if watches.iter().any(|w| w.changed()) {
+            if cx.sess.resp3 {
+                return reply::null3(out);
+            }
             return out.extend_from_slice(b"*-1\r\n");
         }
         // In the log too, the writes stay one transaction.
