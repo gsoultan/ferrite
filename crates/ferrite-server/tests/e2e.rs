@@ -417,3 +417,48 @@ fn more_clients_than_receive_buffers_are_all_served() {
     let mut c = server.connect();
     roundtrip(&mut c, b"DBSIZE\r\n", b":6000\r\n");
 }
+
+#[test]
+fn collections_over_tcp() {
+    let server = Server::start();
+    let mut c = server.connect();
+    roundtrip(
+        &mut c,
+        b"RPUSH l a b c\r\nLRANGE l 0 -1\r\nHSET h f v\r\nHGETALL h\r\n",
+        b":3\r\n*3\r\n$1\r\na\r\n$1\r\nb\r\n$1\r\nc\r\n:1\r\n*2\r\n$1\r\nf\r\n$1\r\nv\r\n",
+    );
+    roundtrip(
+        &mut c,
+        b"ZADD z 1.5 m\r\nZRANGE z 0 -1 WITHSCORES\r\nSADD s x\r\nSMEMBERS s\r\nGET l\r\n",
+        b":1\r\n*2\r\n$1\r\nm\r\n$3\r\n1.5\r\n:1\r\n*1\r\n$1\r\nx\r\n-WRONGTYPE Operation against a key holding the wrong kind of value\r\n",
+    );
+}
+
+#[test]
+fn collections_are_evicted_under_maxmemory() {
+    let server = Server::start_with(&["--maxmemory", "2mb", "--maxmemory-policy", "allkeys-lru"]);
+    let mut c = server.connect();
+    // Far more than 2 MB of list items, in many keys.
+    let mut batch = Vec::new();
+    for i in 0..200 {
+        batch.extend_from_slice(format!("RPUSH list{i}").as_bytes());
+        for j in 0..200 {
+            batch.extend_from_slice(format!(" item-{j:060}").as_bytes());
+        }
+        batch.extend_from_slice(b"\r\n");
+    }
+    c.write_all(&batch).unwrap();
+    let mut seen = Vec::new();
+    while seen.iter().filter(|&&b| b == b'\n').count() < 200 {
+        seen.extend(read_some(&mut c));
+    }
+    assert!(
+        !seen.starts_with(b"-"),
+        "{}",
+        String::from_utf8_lossy(&seen)
+    );
+    roundtrip(&mut c, b"DBSIZE\r\n", b":");
+    let reply = read_some(&mut c);
+    let n: usize = String::from_utf8_lossy(&reply).trim().parse().unwrap();
+    assert!(n > 0 && n < 200, "{n} keys left");
+}

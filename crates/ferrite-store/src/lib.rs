@@ -16,16 +16,22 @@ use std::time::Instant;
 
 mod access;
 mod arena;
+mod bytesmap;
 pub mod clock;
 mod entry;
 pub mod glob;
 pub mod hash;
+mod pack;
 mod prefetch;
 mod table;
+pub mod types;
 
 use access::Track;
 pub use entry::{Entry, EntryRef};
 pub use hash::KeyHashBuilder;
+pub use types::{Collection, Kind, WrongType};
+
+use types::Object;
 
 /// log2 of [`SHARDS`].
 const SHARD_BITS: u32 = 10;
@@ -53,7 +59,47 @@ impl ShardData {
             mem: 0,
             mem_delta: 0,
             track: Track::None,
+            objects: Vec::new(),
+            free_ids: Vec::new(),
         }
+    }
+
+    /// Store `o` and return its id.
+    fn add_object(&mut self, o: Object) -> Option<u32> {
+        if let Some(id) = self.free_ids.pop()
+            && let Some(slot) = self.objects.get_mut(id as usize)
+        {
+            *slot = Some(o);
+            return Some(id);
+        }
+        let id = u32::try_from(self.objects.len()).ok()?;
+        self.objects.push(Some(o));
+        Some(id)
+    }
+
+    /// Take out the object `id`, freeing the id.
+    fn take_object(&mut self, id: u32) -> Option<Object> {
+        let o = self.objects.get_mut(id as usize)?.take()?;
+        if self.objects.len() == id as usize + 1 {
+            self.objects.pop();
+            // Trailing free slots go too, so the slab shrinks with its use.
+            while self.objects.last().is_some_and(Option::is_none) {
+                self.objects.pop();
+            }
+            let len = self.objects.len();
+            self.free_ids.retain(|&f| (f as usize) < len);
+        } else {
+            self.free_ids.push(id);
+        }
+        Some(o)
+    }
+
+    fn object(&self, id: u32) -> Option<&Object> {
+        self.objects.get(id as usize)?.as_ref()
+    }
+
+    fn object_mut(&mut self, id: u32) -> Option<&mut Object> {
+        self.objects.get_mut(id as usize)?.as_mut()
     }
 }
 
@@ -74,6 +120,11 @@ struct ShardData {
     /// What uses of a key to record, set by the eviction policy. Kept in
     /// every shard so reading it costs nothing once the shard is locked.
     track: Track,
+    /// The collections keys of this shard hold, by id (an entry of another
+    /// kind than string stores its id as its value).
+    objects: Vec<Option<Object>>,
+    /// Ids in `objects` free for reuse.
+    free_ids: Vec<u32>,
 }
 
 /// Flush a shard's memory delta to the shared counter once it reaches this
@@ -143,7 +194,8 @@ impl ShardGuard<'_> {
         self.get(key).is_some()
     }
 
-    /// Insert or replace `key`. Returns the previous live entry.
+    /// Insert or replace `key` with a string. Returns the previous live
+    /// entry (a collection's comes without the collection, which is freed).
     pub fn insert(
         &mut self,
         key: Vec<u8>,
@@ -164,21 +216,28 @@ impl ShardGuard<'_> {
         let track = self.data.track;
         let map = &mut self.data.map;
         let (delta, old_ttl) = if let Some((pos, e)) = map.lookup(key) {
-            let (old_ttl, expired) = (e.ttl(), e.is_expired(now));
+            let (old_ttl, expired, id) = (e.ttl(), e.is_expired(now), e.object_id());
             if expired {
                 self.counters.expired_keys.fetch_add(1, Ordering::Relaxed);
             }
             let mut delta = 0;
+            if let Some(id) = id {
+                // A collection is replaced by a string.
+                map.set_kind(pos, Kind::String);
+                let freed = self.data.take_object(id).map_or(0, |o| o.bytes());
+                delta -= signed(freed);
+            }
+            let map = &mut self.data.map;
             if let Some((d, dst)) = map.reshape(pos, value.len(), ttl) {
                 fill(dst, value);
-                delta = d;
+                delta += d;
             }
             // The entry may have moved, but its position in the table holds.
             self.touch(pos);
             (delta, old_ttl)
         } else {
             let fresh = access::fresh(track, now);
-            let Some(pos) = map.insert_new(key, value, ttl, fresh) else {
+            let Some(pos) = map.insert_new(key, value, ttl, fresh, Kind::String) else {
                 return;
             };
             (signed(map.footprint(pos)), 0)
@@ -190,12 +249,143 @@ impl ShardGuard<'_> {
         }
     }
 
-    /// Remove `key`. Returns the entry if it was live.
+    /// Remove `key`. Returns the entry if it was live, with its collection
+    /// if it held one.
     pub fn remove(&mut self, key: &[u8]) -> Option<Entry> {
         let (pos, e) = self.data.map.lookup(key)?;
-        let owned = (!e.is_expired(self.ticks)).then(|| e.to_owned());
+        if e.is_expired(self.ticks) {
+            self.remove_at(pos);
+            return None;
+        }
+        let (owned, id) = (e.to_owned(), e.object_id());
+        let Some(id) = id else {
+            self.remove_at(pos);
+            return Some(owned);
+        };
+        // Detach the collection before the entry goes, so it is kept.
+        let o = self.data.take_object(id)?;
+        self.add_mem(-signed(o.bytes()));
+        self.data.map.set_kind(pos, Kind::String);
         self.remove_at(pos);
-        owned
+        Some(Entry::with_object(o, owned.expires_at()))
+    }
+
+    /// Store a removed entry under `key`, replacing what is there (RENAME).
+    pub fn insert_entry(&mut self, key: &[u8], entry: Entry) {
+        let (value, expires_at, object) = entry.into_parts();
+        match object {
+            None => self.put(key, &value, expires_at),
+            Some(o) => {
+                self.delete(key);
+                let ttl = expires_at.map_or(0, clock::to_ticks);
+                self.add_collection(key, o, ttl);
+            }
+        }
+    }
+
+    /// Add `key`, which must be missing, holding the collection `o`.
+    fn add_collection(&mut self, key: &[u8], o: Object, ttl: u64) {
+        let (kind, bytes) = (o.kind(), o.bytes());
+        let Some(id) = self.data.add_object(o) else {
+            return;
+        };
+        let fresh = access::fresh(self.data.track, self.ticks);
+        let map = &mut self.data.map;
+        let Some(pos) = map.insert_new(key, &id.to_le_bytes(), ttl, fresh, kind) else {
+            self.data.take_object(id);
+            return;
+        };
+        let size = map.footprint(pos);
+        self.adjust_volatile(0, ttl);
+        self.add_mem(signed(size + bytes));
+        if ttl != 0 {
+            self.push_deadline(ttl, key.to_vec());
+        }
+    }
+
+    /// What a live `key` holds.
+    pub fn kind(&mut self, key: &[u8]) -> Option<Kind> {
+        self.get(key).map(|e| e.kind())
+    }
+
+    /// The live string at `key`, or [`WrongType`] if it holds a collection.
+    pub fn get_string(&mut self, key: &[u8]) -> Result<Option<EntryRef<'_>>, WrongType> {
+        match self.get(key) {
+            Some(e) if e.kind() != Kind::String => Err(WrongType),
+            found => Ok(found),
+        }
+    }
+
+    /// Run `f` on the collection at `key`. `Ok(None)` if the key is missing.
+    pub fn view<T: Collection, R>(
+        &mut self,
+        key: &[u8],
+        f: impl FnOnce(&T) -> R,
+    ) -> Result<Option<R>, WrongType> {
+        let Some(e) = self.get(key) else {
+            return Ok(None);
+        };
+        if e.kind() != T::KIND {
+            return Err(WrongType);
+        }
+        let id = e.object_id();
+        let o = id.and_then(|id| self.data.object(id)).and_then(T::of);
+        Ok(o.map(f))
+    }
+
+    /// Run `f` on the collection at `key`, creating an empty one first if
+    /// the key is missing and `create` is set. Keeps the memory count in
+    /// step, and deletes the key if `f` leaves the collection empty.
+    /// `Ok(None)` if the key is missing and `create` is not set.
+    pub fn update<T: Collection, R>(
+        &mut self,
+        key: &[u8],
+        create: bool,
+        f: impl FnOnce(&mut T) -> R,
+    ) -> Result<Option<R>, WrongType> {
+        let Some((pos, _, _)) = self.live(key) else {
+            if !create {
+                return Ok(None);
+            }
+            let mut c = T::create(*self.data.map.hasher());
+            let r = f(&mut c);
+            let o = c.into_object();
+            if !o.is_empty() {
+                self.add_collection(key, o, 0);
+            }
+            return Ok(Some(r));
+        };
+        let Some(e) = self.data.map.entry(pos) else {
+            return Ok(None);
+        };
+        if e.kind() != T::KIND {
+            return Err(WrongType);
+        }
+        let Some(id) = e.object_id() else {
+            return Ok(None);
+        };
+        let Some(o) = self.data.object_mut(id) else {
+            return Ok(None);
+        };
+        let before = o.bytes();
+        let Some(c) = T::of_mut(o) else {
+            return Ok(None);
+        };
+        let r = f(c);
+        let (after, empty) = (o.bytes(), o.is_empty());
+        self.add_mem(signed(after) - signed(before));
+        if empty {
+            self.remove_at(pos);
+        }
+        Ok(Some(r))
+    }
+
+    /// The position, value length and deadline of a live string at `key`.
+    /// `None` if it is missing or holds a collection.
+    fn live_string(&mut self, key: &[u8]) -> Option<(table::Pos, usize, u64)> {
+        let found = self.live(key)?;
+        let kind = self.data.map.entry(found.0)?.kind();
+        (kind == Kind::String).then_some(found)
     }
 
     /// Remove `key`. Returns true if it was live. Allocates nothing.
@@ -213,15 +403,16 @@ impl ShardGuard<'_> {
     }
 
     fn remove_at(&mut self, pos: table::Pos) {
-        let (ttl, expired) = self
-            .data
-            .map
-            .entry(pos)
-            .map_or((0, false), |e| (e.ttl(), e.is_expired(self.ticks)));
+        let (ttl, expired, id) = self.data.map.entry(pos).map_or((0, false, None), |e| {
+            (e.ttl(), e.is_expired(self.ticks), e.object_id())
+        });
         if expired {
             self.counters.expired_keys.fetch_add(1, Ordering::Relaxed);
         }
-        let size = self.data.map.footprint(pos);
+        let mut size = self.data.map.footprint(pos);
+        if let Some(id) = id {
+            size += self.data.take_object(id).map_or(0, |o| o.bytes());
+        }
         self.adjust_volatile(ttl, 0);
         self.add_mem(-signed(size));
         self.data.map.remove_at(pos);
@@ -285,7 +476,7 @@ impl ShardGuard<'_> {
     /// Append to a live value (APPEND), keeping its TTL. Returns the new
     /// length, or `None` if the key is missing.
     pub fn append(&mut self, key: &[u8], data: &[u8]) -> Option<usize> {
-        let (pos, len, ttl) = self.live(key)?;
+        let (pos, len, ttl) = self.live_string(key)?;
         let new_len = len.checked_add(data.len())?;
         let v = self.reshape(pos, new_len, ttl, ttl)?;
         fill(v.get_mut(len..).unwrap_or_default(), data);
@@ -296,7 +487,7 @@ impl ShardGuard<'_> {
     /// shorter than `offset`. Keeps the TTL. Returns the new length, or
     /// `None` if the key is missing.
     pub fn set_range(&mut self, key: &[u8], offset: usize, data: &[u8]) -> Option<usize> {
-        let (pos, len, ttl) = self.live(key)?;
+        let (pos, len, ttl) = self.live_string(key)?;
         let new_len = len.max(offset.checked_add(data.len())?);
         let v = self.reshape(pos, new_len, ttl, ttl)?;
         fill(v.get_mut(offset..).unwrap_or_default(), data);
@@ -307,7 +498,7 @@ impl ShardGuard<'_> {
     /// Returns false if the key is missing. Does not allocate when the new
     /// value fits the entry's storage.
     pub fn set_value(&mut self, key: &[u8], value: &[u8]) -> bool {
-        let Some((pos, _, ttl)) = self.live(key) else {
+        let Some((pos, _, ttl)) = self.live_string(key) else {
             return false;
         };
         if let Some(v) = self.reshape(pos, value.len(), ttl, ttl) {
@@ -846,9 +1037,14 @@ impl Db {
     }
 
     /// One step of SCAN. The cursor is the next shard to visit; each call
-    /// returns the matching live keys of one shard. Returns the next cursor
+    /// returns the matching live keys of one shard (of `kind` only, if set). Returns the next cursor
     /// (0 when done) and the keys.
-    pub fn scan(&self, cursor: u64, pattern: Option<&[u8]>) -> (u64, Vec<Vec<u8>>) {
+    pub fn scan(
+        &self,
+        cursor: u64,
+        pattern: Option<&[u8]>,
+        kind: Option<Kind>,
+    ) -> (u64, Vec<Vec<u8>>) {
         let Some(idx) = usize::try_from(cursor).ok().filter(|&i| i < SHARDS) else {
             return (0, Vec::new());
         };
@@ -858,7 +1054,11 @@ impl Db {
             .data
             .map
             .iter()
-            .filter(|(k, e, _)| !e.is_expired(now) && pattern.is_none_or(|p| glob::matches(p, k)))
+            .filter(|(k, e, _)| {
+                !e.is_expired(now)
+                    && kind.is_none_or(|t| e.kind() == t)
+                    && pattern.is_none_or(|p| glob::matches(p, k))
+            })
             .map(|(k, _, _)| k.to_vec())
             .collect();
         let next = if idx + 1 >= SHARDS { 0 } else { idx as u64 + 1 };
@@ -1115,6 +1315,93 @@ mod tests {
     }
 
     #[test]
+    fn collections_are_typed_counted_and_freed() {
+        use types::{HashObj, SetObj};
+        let db = Db::new();
+        set(&db, b"s", b"string", None);
+        let base = db.used_memory_exact();
+        let mut g = db.lock(b"h");
+        // Missing without `create`: nothing happens.
+        assert_eq!(g.update::<HashObj, _>(b"h", false, |h| h.len()), Ok(None));
+        assert_eq!(g.kind(b"h"), None);
+        for i in 0..1000 {
+            let f = format!("field{i}");
+            let r = g.update::<HashObj, _>(b"h", true, |h| h.set(f.as_bytes(), b"value"));
+            assert_eq!(r, Ok(Some(true)));
+        }
+        assert_eq!(g.kind(b"h"), Some(Kind::Hash));
+        assert_eq!(g.get_string(b"h").map(|e| e.is_some()), Err(WrongType));
+        assert_eq!(g.view::<SetObj, _>(b"h", |s| s.len()), Err(WrongType));
+        assert_eq!(
+            g.view::<HashObj, _>(b"h", |h| h.get(b"field7").map(<[u8]>::to_vec)),
+            Ok(Some(Some(b"value".to_vec())))
+        );
+        // String commands leave a collection alone.
+        assert!(!g.set_value(b"h", b"x"));
+        assert_eq!(g.append(b"h", b"x"), None);
+        drop(g);
+        let with_hash = db.used_memory_exact();
+        assert!(with_hash > base + 1000 * 10, "{with_hash} vs {base}");
+
+        // RENAME moves the collection with its TTL.
+        let later = Instant::now() + std::time::Duration::from_secs(100);
+        db.lock(b"h").set_expiry(b"h", Some(later));
+        let e = db.lock(b"h").remove(b"h").unwrap();
+        assert_eq!(e.kind(), Kind::Hash);
+        db.lock(b"h2").insert_entry(b"h2", e);
+        let mut g = db.lock(b"h2");
+        assert_eq!(g.kind(b"h2"), Some(Kind::Hash));
+        assert!(g.get(b"h2").unwrap().expires_at().is_some());
+        assert_eq!(g.view::<HashObj, _>(b"h2", |h| h.len()), Ok(Some(1000)));
+        drop(g);
+        assert_eq!(db.lock(b"h").kind(b"h"), None);
+        // The same, give or take the 8-byte deadline and the key length.
+        assert!(db.used_memory_exact().abs_diff(with_hash) <= 16);
+
+        // Removing every field deletes the key and gives the memory back.
+        for i in 0..1000 {
+            let f = format!("field{i}");
+            let _ = db
+                .lock(b"h2")
+                .update::<HashObj, _>(b"h2", false, |h| h.remove(f.as_bytes()));
+        }
+        assert_eq!(db.lock(b"h2").kind(b"h2"), None);
+        assert_eq!(db.used_memory_exact(), base);
+
+        // SET over a collection frees it.
+        let _ = db
+            .lock(b"x")
+            .update::<SetObj, _>(b"x", true, |s| s.add(b"m"));
+        db.lock(b"x").put(b"x", b"v", None);
+        let mut g = db.lock(b"x");
+        assert_eq!(g.get_string(b"x").unwrap().unwrap().value(), b"v");
+        drop(g);
+        db.lock(b"x").delete(b"x");
+        assert_eq!(db.used_memory_exact(), base);
+    }
+
+    #[test]
+    fn expired_collections_are_freed() {
+        use types::ListObj;
+        let db = Db::new();
+        let base = db.used_memory_exact();
+        for i in 0..100 {
+            let k = format!("list{i}");
+            let mut g = db.lock(k.as_bytes());
+            let _ = g.update::<ListObj, _>(k.as_bytes(), true, |l| {
+                for j in 0..200 {
+                    l.push_back(format!("item{j}").as_bytes());
+                }
+            });
+            g.set_expiry(k.as_bytes(), Some(Instant::now()));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert_eq!(db.purge_expired(1000), 100);
+        assert_eq!(db.len(), 0);
+        assert_eq!(db.used_memory_exact(), base);
+    }
+
+    #[test]
     fn scan_visits_every_key_once() {
         let db = Db::new();
         for i in 0..1000u32 {
@@ -1123,7 +1410,7 @@ mod tests {
         let mut cursor = 0;
         let mut seen = Vec::new();
         loop {
-            let (next, keys) = db.scan(cursor, Some(b"k1*"));
+            let (next, keys) = db.scan(cursor, Some(b"k1*"), None);
             seen.extend(keys);
             if next == 0 {
                 break;

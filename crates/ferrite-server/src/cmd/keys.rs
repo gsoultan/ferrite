@@ -1,6 +1,7 @@
 //! Key-space and TTL commands.
 
 use ferrite_proto::{Frame, reply};
+use ferrite_store::Kind;
 
 use super::{
     Ctx, Deadline, TimeUnit, deadline, invalid_expire, is, ms_until, not_integer, parse_i64,
@@ -41,12 +42,8 @@ pub fn exists(cx: &mut Ctx<'_>, a: &[&[u8]], out: &mut Vec<u8>) {
 
 pub fn type_(cx: &mut Ctx<'_>, a: &[&[u8]]) -> Frame {
     let [_, key] = a else { return syntax_error() };
-    let kind = if cx.srv.db.lock(key).contains(key) {
-        "string"
-    } else {
-        "none"
-    };
-    Frame::Simple(kind.into())
+    let kind = cx.srv.db.lock(key).kind(key);
+    Frame::Simple(kind.map_or("none", |k| k.name()).into())
 }
 
 fn rename_with(cx: &mut Ctx<'_>, a: &[&[u8]], nx: bool) -> Frame {
@@ -70,7 +67,7 @@ fn rename_with(cx: &mut Ctx<'_>, a: &[&[u8]], nx: bool) -> Frame {
         return Frame::err("ERR no such key");
     };
     if let Some(g) = m.shard(dst) {
-        g.insert(dst.to_vec(), entry.value().to_vec(), entry.expires_at());
+        g.insert_entry(dst, entry);
     }
     if nx { Frame::Integer(1) } else { Frame::ok() }
 }
@@ -238,7 +235,8 @@ pub fn scan(cx: &mut Ctx<'_>, a: &[&[u8]]) -> Frame {
         return Frame::err("ERR invalid cursor");
     };
     let mut pattern = None;
-    let mut only_strings = true;
+    // A TYPE no key can have matches nothing.
+    let mut kind: Option<Option<Kind>> = None;
     let mut it = opts.iter();
     while let Some(o) = it.next() {
         let Some(v) = it.next() else {
@@ -252,13 +250,20 @@ pub fn scan(cx: &mut Ctx<'_>, a: &[&[u8]]) -> Frame {
                 return syntax_error();
             }
         } else if is(o, "TYPE") {
-            only_strings = is(v, "string");
+            kind = Some(
+                [Kind::String, Kind::Hash, Kind::List, Kind::Set, Kind::ZSet]
+                    .into_iter()
+                    .find(|k| is(v, k.name())),
+            );
         } else {
             return syntax_error();
         }
     }
-    let (next, keys) = cx.srv.db.scan(cursor, pattern);
-    let keys = if only_strings { keys } else { Vec::new() };
+    let (next, keys) = match kind {
+        Some(None) => (cx.srv.db.scan(cursor, Some(b""), None).0, Vec::new()),
+        Some(k) => cx.srv.db.scan(cursor, pattern, k),
+        None => cx.srv.db.scan(cursor, pattern, None),
+    };
     Frame::Array(vec![
         Frame::Bulk(next.to_string().into_bytes()),
         bulk_array(keys),

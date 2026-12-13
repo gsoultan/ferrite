@@ -4,8 +4,8 @@ use ferrite_proto::{Frame, MAX_BULK_LEN, reply};
 use ferrite_store::ShardGuard;
 
 use super::{
-    Ctx, Deadline, TimeUnit, deadline, invalid_expire, is, not_integer, parse_f64, parse_i64,
-    syntax_error,
+    Ctx, Deadline, TimeUnit, WRONGTYPE, deadline, invalid_expire, is, not_integer, parse_f64,
+    parse_i64, syntax_error, wrong_type,
 };
 
 fn too_large() -> Frame {
@@ -33,9 +33,10 @@ pub fn get(cx: &mut Ctx<'_>, a: &[&[u8]], out: &mut Vec<u8>) {
         return syntax_error().encode(out);
     };
     // Copy the value straight from the store into the output buffer.
-    match cx.srv.db.lock(key).get(key) {
-        Some(e) => reply::bulk(out, e.value()),
-        None => reply::null(out),
+    match cx.srv.db.lock(key).get_string(key) {
+        Ok(Some(e)) => reply::bulk(out, e.value()),
+        Ok(None) => reply::null(out),
+        Err(_) => reply::error(out, WRONGTYPE),
     }
 }
 
@@ -107,6 +108,9 @@ fn set_with_options(cx: &mut Ctx<'_>, a: &[&[u8]]) -> Frame {
         },
         _ => None,
     };
+    if want_old && g.get_string(key).is_err() {
+        return wrong_type();
+    }
     let old = g.get(key).map(|e| e.to_owned());
     let allowed = match cond {
         Cond::Always => true,
@@ -183,17 +187,21 @@ pub fn getset(cx: &mut Ctx<'_>, a: &[&[u8]]) -> Frame {
     let [_, key, value] = a else {
         return syntax_error();
     };
-    let old = cx
-        .srv
-        .db
-        .lock(key)
-        .insert(key.to_vec(), value.to_vec(), None);
+    let mut g = cx.srv.db.lock(key);
+    if g.get_string(key).is_err() {
+        return wrong_type();
+    }
+    let old = g.insert(key.to_vec(), value.to_vec(), None);
     old.map_or(Frame::Null, |e| Frame::Bulk(e.value().to_vec()))
 }
 
 pub fn getdel(cx: &mut Ctx<'_>, a: &[&[u8]]) -> Frame {
     let [_, key] = a else { return syntax_error() };
-    let old = cx.srv.db.lock(key).remove(key);
+    let mut g = cx.srv.db.lock(key);
+    if g.get_string(key).is_err() {
+        return wrong_type();
+    }
+    let old = g.remove(key);
     old.map_or(Frame::Null, |e| Frame::Bulk(e.value().to_vec()))
 }
 
@@ -225,8 +233,10 @@ pub fn getex(cx: &mut Ctx<'_>, a: &[&[u8]]) -> Frame {
         _ => return syntax_error(),
     };
     let mut g = cx.srv.db.lock(key);
-    let Some(value) = g.get(key).map(|e| e.value().to_vec()) else {
-        return Frame::Null;
+    let value = match g.get_string(key) {
+        Ok(Some(e)) => e.value().to_vec(),
+        Ok(None) => return Frame::Null,
+        Err(_) => return wrong_type(),
     };
     match change {
         Change::Keep => {}
@@ -250,9 +260,9 @@ pub fn mget(cx: &mut Ctx<'_>, a: &[&[u8]], out: &mut Vec<u8>) {
     let keys = a.get(1..).unwrap_or_default();
     reply::array_len(out, keys.len());
     for k in keys {
-        match cx.srv.db.lock(k).get(k) {
-            Some(e) => reply::bulk(out, e.value()),
-            None => reply::null(out),
+        match cx.srv.db.lock(k).get_string(k) {
+            Ok(Some(e)) => reply::bulk(out, e.value()),
+            _ => reply::null(out),
         }
     }
 }
@@ -305,7 +315,10 @@ pub fn append(cx: &mut Ctx<'_>, a: &[&[u8]]) -> Frame {
         return syntax_error();
     };
     let mut g = cx.srv.db.lock(key);
-    let current = g.get(key).map_or(0, |e| e.value().len());
+    let current = match g.get_string(key) {
+        Ok(e) => e.map_or(0, |e| e.value().len()),
+        Err(_) => return wrong_type(),
+    };
     if current + data.len() > MAX_BULK_LEN {
         return too_large();
     }
@@ -321,7 +334,10 @@ pub fn append(cx: &mut Ctx<'_>, a: &[&[u8]]) -> Frame {
 
 pub fn strlen(cx: &mut Ctx<'_>, a: &[&[u8]]) -> Frame {
     let [_, key] = a else { return syntax_error() };
-    let len = cx.srv.db.lock(key).get(key).map_or(0, |e| e.value().len());
+    let len = match cx.srv.db.lock(key).get_string(key) {
+        Ok(e) => e.map_or(0, |e| e.value().len()),
+        Err(_) => return wrong_type(),
+    };
     Frame::Integer(i64::try_from(len).unwrap_or(i64::MAX))
 }
 
@@ -333,8 +349,10 @@ pub fn getrange(cx: &mut Ctx<'_>, a: &[&[u8]]) -> Frame {
         return not_integer();
     };
     let mut g = cx.srv.db.lock(key);
-    let Some(e) = g.get(key) else {
-        return Frame::Bulk(Vec::new());
+    let e = match g.get_string(key) {
+        Ok(Some(e)) => e,
+        Ok(None) => return Frame::Bulk(Vec::new()),
+        Err(_) => return wrong_type(),
     };
     let v = e.value();
     let len = i64::try_from(v.len()).unwrap_or(i64::MAX);
@@ -364,7 +382,10 @@ pub fn setrange(cx: &mut Ctx<'_>, a: &[&[u8]]) -> Frame {
         return Frame::err("ERR offset is out of range");
     };
     let mut g = cx.srv.db.lock(key);
-    let current = g.get(key).map_or(0, |e| e.value().len());
+    let current = match g.get_string(key) {
+        Ok(e) => e.map_or(0, |e| e.value().len()),
+        Err(_) => return wrong_type(),
+    };
     if data.is_empty() {
         return Frame::Integer(i64::try_from(current).unwrap_or(i64::MAX));
     }
@@ -393,12 +414,13 @@ pub fn setrange(cx: &mut Ctx<'_>, a: &[&[u8]]) -> Frame {
 /// that is already stored is updated without allocating.
 fn incr_by(cx: &mut Ctx<'_>, key: &[u8], delta: i64, out: &mut Vec<u8>) {
     let mut g = cx.srv.db.lock(key);
-    let current = match g.get(key) {
-        None => 0,
-        Some(e) => match parse_i64(e.value()) {
+    let current = match g.get_string(key) {
+        Ok(None) => 0,
+        Ok(Some(e)) => match parse_i64(e.value()) {
             Some(n) => n,
             None => return not_integer().encode(out),
         },
+        Err(_) => return reply::error(out, WRONGTYPE),
     };
     let Some(next) = current.checked_add(delta) else {
         return reply::error(out, "ERR increment or decrement would overflow");
@@ -458,12 +480,13 @@ pub fn incrbyfloat(cx: &mut Ctx<'_>, a: &[&[u8]]) -> Frame {
         return Frame::err("ERR value is not a valid float");
     };
     let mut g = cx.srv.db.lock(key);
-    let current = match g.get(key) {
-        None => 0.0,
-        Some(e) => match parse_f64(e.value()) {
+    let current = match g.get_string(key) {
+        Ok(None) => 0.0,
+        Ok(Some(e)) => match parse_f64(e.value()) {
             Some(f) => f,
             None => return Frame::err("ERR value is not a valid float"),
         },
+        Err(_) => return wrong_type(),
     };
     let next = current + delta;
     if !next.is_finite() {
