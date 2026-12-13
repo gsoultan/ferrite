@@ -462,3 +462,112 @@ fn collections_are_evicted_under_maxmemory() {
     let n: usize = String::from_utf8_lossy(&reply).trim().parse().unwrap();
     assert!(n > 0 && n < 200, "{n} keys left");
 }
+
+/// A client that sends inline commands and reads whole replies, rendered
+/// as text: `:1`, `$hello`, `nil`, `-ERR ...`, `[a,b]`.
+struct Client {
+    w: TcpStream,
+    r: BufReader<TcpStream>,
+}
+
+impl Client {
+    fn new(server: &Server) -> Client {
+        let w = server.connect();
+        let r = BufReader::new(w.try_clone().unwrap());
+        Client { w, r }
+    }
+
+    fn cmd(&mut self, line: &str) -> String {
+        self.w.write_all(format!("{line}\r\n").as_bytes()).unwrap();
+        self.reply()
+    }
+
+    fn reply(&mut self) -> String {
+        let mut line = String::new();
+        self.r.read_line(&mut line).unwrap();
+        let line = line.trim_end();
+        let (kind, rest) = line.split_at(1);
+        match kind {
+            "+" | "-" | ":" => line.to_string(),
+            "$" if rest == "-1" => "nil".into(),
+            "$" => {
+                let n: usize = rest.parse().unwrap();
+                let mut buf = vec![0; n + 2];
+                self.r.read_exact(&mut buf).unwrap();
+                format!("${}", String::from_utf8_lossy(&buf[..n]))
+            }
+            "*" if rest == "-1" => "nil".into(),
+            "*" => {
+                let n: usize = rest.parse().unwrap();
+                let items: Vec<String> = (0..n).map(|_| self.reply()).collect();
+                format!("[{}]", items.join(","))
+            }
+            _ => panic!("unexpected reply {line:?}"),
+        }
+    }
+}
+
+#[test]
+fn watch_makes_check_and_set_safe_across_clients() {
+    let server = Server::start_with(&["--threads", "4"]);
+    let clients = 8;
+    let rounds = 200;
+    std::thread::scope(|s| {
+        for _ in 0..clients {
+            s.spawn(|| {
+                let mut c = Client::new(&server);
+                let mut done = 0;
+                while done < rounds {
+                    c.cmd("WATCH counter");
+                    let v = c.cmd("GET counter");
+                    let n: u64 = v.strip_prefix('$').map_or(0, |n| n.parse().unwrap());
+                    c.cmd("MULTI");
+                    c.cmd(&format!("SET counter {}", n + 1));
+                    if c.cmd("EXEC") != "nil" {
+                        done += 1;
+                    }
+                }
+            });
+        }
+    });
+    let mut c = Client::new(&server);
+    assert_eq!(c.cmd("GET counter"), format!("${}", clients * rounds));
+}
+
+#[test]
+fn no_command_runs_inside_another_clients_exec() {
+    let server = Server::start_with(&["--threads", "4"]);
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        for _ in 0..3 {
+            s.spawn(|| {
+                let mut c = Client::new(&server);
+                for _ in 0..300 {
+                    c.cmd("MULTI");
+                    c.cmd("INCR x");
+                    c.cmd("INCR y");
+                    assert!(c.cmd("EXEC").starts_with("[:"));
+                }
+            });
+        }
+        let readers: Vec<_> = (0..3)
+            .map(|_| {
+                s.spawn(|| {
+                    let mut c = Client::new(&server);
+                    let mut reads = 0;
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) || reads == 0 {
+                        let r = c.cmd("MGET x y");
+                        let parts: Vec<&str> = r.trim_matches(['[', ']']).split(',').collect();
+                        assert_eq!(parts[0], parts[1], "{r}");
+                        reads += 1;
+                    }
+                })
+            })
+            .collect();
+        std::thread::sleep(Duration::from_millis(1500));
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        for r in readers {
+            r.join().unwrap();
+        }
+    });
+}

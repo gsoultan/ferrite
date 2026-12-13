@@ -463,6 +463,8 @@ impl Conn {
                 }
                 srv.db.prefetch_batch(keys.get(..n).unwrap_or_default());
             }
+            // One shared hold on the gate for the batch (see `gate`).
+            let _gate = srv.gate.shared();
             for i in 0..starts.len() {
                 if i > 0 && self.pending_output() >= MAX_PENDING_OUTPUT {
                     if self.make_room() == Status::Close {

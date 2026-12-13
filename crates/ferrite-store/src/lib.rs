@@ -61,6 +61,7 @@ impl ShardData {
             track: Track::None,
             objects: Vec::new(),
             free_ids: Vec::new(),
+            watched: Vec::new(),
         }
     }
 
@@ -125,6 +126,16 @@ struct ShardData {
     objects: Vec<Option<Object>>,
     /// Ids in `objects` free for reuse.
     free_ids: Vec<u32>,
+    /// Keys some client WATCHes, with a version bumped on every write.
+    /// Usually empty, so writes check it with one branch.
+    watched: Vec<Watched>,
+}
+
+#[derive(Debug)]
+struct Watched {
+    key: Box<[u8]>,
+    version: u64,
+    watchers: u32,
 }
 
 /// Flush a shard's memory delta to the shared counter once it reaches this
@@ -211,6 +222,7 @@ impl ShardGuard<'_> {
     /// existing entry is rewritten in place when the new one fits its
     /// storage, so overwriting a key allocates nothing.
     pub fn put(&mut self, key: &[u8], value: &[u8], expires_at: Option<Instant>) {
+        self.note_write(key);
         let ttl = expires_at.map_or(0, clock::to_ticks);
         let now = self.ticks;
         let track = self.data.track;
@@ -285,6 +297,7 @@ impl ShardGuard<'_> {
 
     /// Add `key`, which must be missing, holding the collection `o`.
     fn add_collection(&mut self, key: &[u8], o: Object, ttl: u64) {
+        self.note_write(key);
         let (kind, bytes) = (o.kind(), o.bytes());
         let Some(id) = self.data.add_object(o) else {
             return;
@@ -343,6 +356,7 @@ impl ShardGuard<'_> {
         create: bool,
         f: impl FnOnce(&mut T) -> R,
     ) -> Result<Option<R>, WrongType> {
+        self.note_write(key);
         let Some((pos, _, _)) = self.live(key) else {
             if !create {
                 return Ok(None);
@@ -403,6 +417,7 @@ impl ShardGuard<'_> {
     }
 
     fn remove_at(&mut self, pos: table::Pos) {
+        self.note_write_at(pos);
         let (ttl, expired, id) = self.data.map.entry(pos).map_or((0, false, None), |e| {
             (e.ttl(), e.is_expired(self.ticks), e.object_id())
         });
@@ -440,6 +455,7 @@ impl ShardGuard<'_> {
         old_ttl: u64,
         ttl: u64,
     ) -> Option<&mut [u8]> {
+        self.note_write_at(pos);
         let (delta, _) = self.data.map.reshape(pos, len, ttl)?;
         self.adjust_volatile(old_ttl, ttl);
         self.add_mem(delta);
@@ -505,6 +521,35 @@ impl ShardGuard<'_> {
             fill(v, value);
         }
         true
+    }
+
+    /// Bump the version of `key` if a client watches it.
+    #[inline]
+    fn note_write(&mut self, key: &[u8]) {
+        if self.data.watched.is_empty() {
+            return;
+        }
+        for w in &mut self.data.watched {
+            if *w.key == *key {
+                w.version += 1;
+            }
+        }
+    }
+
+    /// [`note_write`](Self::note_write) for the entry at `pos`.
+    #[inline]
+    fn note_write_at(&mut self, pos: table::Pos) {
+        if self.data.watched.is_empty() {
+            return;
+        }
+        let data = &mut *self.data;
+        if let Some(key) = data.map.key(pos) {
+            for w in &mut data.watched {
+                if *w.key == *key {
+                    w.version += 1;
+                }
+            }
+        }
     }
 
     /// The time this guard treats as "now".
@@ -685,6 +730,39 @@ impl ShardGuard<'_> {
         self.remove_at(pos);
         self.flush_mem();
         true
+    }
+}
+
+/// A key watched by one client (see [`Db::watch`]).
+#[derive(Debug)]
+pub struct Watch {
+    db: Db,
+    shard: usize,
+    key: Box<[u8]>,
+    version: u64,
+}
+
+impl Watch {
+    /// Whether the key was written since the watch began.
+    pub fn changed(&self) -> bool {
+        let g = self.db.lock_index(self.shard, clock::now_and_ticks());
+        let w = g.data.watched.iter().find(|w| w.key == self.key);
+        w.is_none_or(|w| w.version != self.version)
+    }
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        let mut g = self.db.lock_index(self.shard, clock::now_and_ticks());
+        let watched = &mut g.data.watched;
+        if let Some(i) = watched.iter().position(|w| w.key == self.key)
+            && let Some(w) = watched.get_mut(i)
+        {
+            w.watchers -= 1;
+            if w.watchers == 0 {
+                watched.swap_remove(i);
+            }
+        }
     }
 }
 
@@ -1004,12 +1082,46 @@ impl Db {
     pub fn flush(&self) {
         self.for_each_shard(|g| {
             g.flush_mem();
-            let fresh = ShardData::empty(*g.data.map.hasher());
+            let mut fresh = ShardData::empty(*g.data.map.hasher());
+            // Watches survive, and see the flush as a change.
+            fresh.watched = std::mem::take(&mut g.data.watched);
+            for w in &mut fresh.watched {
+                w.version += 1;
+            }
             let old = std::mem::replace(&mut *g.data, fresh);
             g.counters.used_memory.fetch_sub(old.mem, Ordering::Relaxed);
             // Free the old entries here, outside other shards' locks.
             drop(old);
         });
+    }
+
+    /// Start watching `key` (WATCH): the returned watch reports whether
+    /// the key was written since, and stops watching when dropped.
+    pub fn watch(&self, key: &[u8]) -> Watch {
+        let shard = self.shard_index(key);
+        let mut g = self.lock_index(shard, clock::now_and_ticks());
+        let watched = &mut g.data.watched;
+        let version = match watched.iter_mut().find(|w| *w.key == *key) {
+            Some(w) => {
+                w.watchers += 1;
+                w.version
+            }
+            None => {
+                watched.push(Watched {
+                    key: key.into(),
+                    version: 0,
+                    watchers: 1,
+                });
+                0
+            }
+        };
+        drop(g);
+        Watch {
+            db: self.clone(),
+            shard,
+            key: key.into(),
+            version,
+        }
     }
 
     /// Delete expired keys, doing at most `budget_per_shard` heap pops per
@@ -1378,6 +1490,33 @@ mod tests {
         drop(g);
         db.lock(b"x").delete(b"x");
         assert_eq!(db.used_memory_exact(), base);
+    }
+
+    #[test]
+    fn watches_see_writes_to_their_key_only() {
+        let db = Db::new();
+        set(&db, b"a", b"1", None);
+        let w = db.watch(b"a");
+        let w2 = db.watch(b"a");
+        let other = db.watch(b"b");
+        assert!(!w.changed());
+        set(&db, b"c", b"1", None);
+        assert!(!w.changed());
+        db.lock(b"a").put(b"a", b"2", None);
+        assert!(w.changed() && w2.changed());
+        assert!(!other.changed());
+        let _ = db
+            .lock(b"b")
+            .update::<types::SetObj, _>(b"b", true, |s| s.add(b"x"));
+        assert!(other.changed());
+        drop((w, w2, other));
+        assert!(db.lock(b"a").data.watched.is_empty());
+        let w = db.watch(b"a");
+        db.lock(b"a").delete(b"a");
+        assert!(w.changed());
+        let w = db.watch(b"z");
+        db.flush();
+        assert!(w.changed());
     }
 
     #[test]

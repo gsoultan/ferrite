@@ -23,6 +23,7 @@ mod keys;
 mod lists;
 mod sets;
 mod strings;
+mod tx;
 mod zsets;
 
 /// What a handler gets to work with.
@@ -44,6 +45,7 @@ enum Handler {
 const WRITE: u8 = 1; // changes data
 const DENYOOM: u8 = 2; // may grow memory: refused when over maxmemory
 const NOAUTH: u8 = 4; // allowed before AUTH
+const TX: u8 = 8; // runs at once inside MULTI instead of being queued
 
 pub struct Spec {
     pub name: &'static str,
@@ -181,6 +183,12 @@ pub static COMMANDS: &[Spec] = &[
     cmd!("zinterstore", -4, WRITE | DENYOOM, zsets::zinterstore),
     cmd!("zdiffstore", -4, WRITE | DENYOOM, zsets::zdiffstore),
     cmd!("zintercard", -3, 0, zsets::zintercard),
+    // Transactions
+    cmd!("multi", 1, TX, tx::multi),
+    cmd!("exec", 1, TX, direct tx::exec),
+    cmd!("discard", 1, TX, tx::discard),
+    cmd!("watch", -2, TX, tx::watch),
+    cmd!("unwatch", 1, TX, tx::unwatch),
     // Keys and TTLs
     cmd!("del", -2, WRITE, direct keys::del),
     cmd!("unlink", -2, WRITE, direct keys::del),
@@ -246,6 +254,7 @@ pub fn execute(cx: &mut Ctx<'_>, args: &[&[u8]], out: &mut Vec<u8>) {
         return reply::error(out, "ERR empty command");
     };
     let Some(spec) = lookup(name) else {
+        cx.sess.multi_failed |= cx.sess.multi.is_some();
         return unknown_command(args).encode(out);
     };
     if !cx.sess.authenticated && spec.flags & NOAUTH == 0 {
@@ -253,7 +262,14 @@ pub fn execute(cx: &mut Ctx<'_>, args: &[&[u8]], out: &mut Vec<u8>) {
     }
     let n = i32::try_from(args.len()).unwrap_or(i32::MAX);
     if (spec.arity > 0 && n != spec.arity) || (spec.arity < 0 && n < -spec.arity) {
+        cx.sess.multi_failed |= cx.sess.multi.is_some();
         return wrong_args(spec.name).encode(out);
+    }
+    if spec.flags & TX == 0
+        && let Some(queue) = cx.sess.multi.as_mut()
+    {
+        queue.push(args.iter().map(|a| a.to_vec()).collect());
+        return reply::simple(out, "QUEUED");
     }
     if spec.flags & DENYOOM != 0 && !make_room(cx) {
         return reply::error(

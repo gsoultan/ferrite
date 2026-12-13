@@ -4,9 +4,10 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
-use ferrite_store::Db;
+use ferrite_store::{Db, Watch};
 
 use crate::config::Settings;
+use crate::gate::Gate;
 
 /// Everything a command handler may need that outlives one connection.
 #[derive(Debug)]
@@ -16,6 +17,8 @@ pub struct Server {
     pub stats: Stats,
     pub started: Instant,
     pub port: u16,
+    /// Held shared while commands run; EXEC holds it alone.
+    pub gate: Gate,
     next_client_id: AtomicU64,
 }
 
@@ -36,6 +39,7 @@ impl Server {
             stats: Stats::default(),
             started: Instant::now(),
             port,
+            gate: Gate::default(),
             next_client_id: AtomicU64::new(1),
         }
     }
@@ -48,6 +52,9 @@ impl Server {
             name: None,
             authenticated: !self.settings.has_password(),
             rng: id.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1,
+            multi: None,
+            multi_failed: false,
+            watches: Vec::new(),
         }
     }
 }
@@ -60,6 +67,12 @@ pub struct Session {
     pub name: Option<Vec<u8>>,
     pub authenticated: bool,
     rng: u64,
+    /// Commands queued since MULTI, if in a transaction.
+    pub multi: Option<Vec<Vec<Vec<u8>>>>,
+    /// A command queued since MULTI was refused: EXEC must fail.
+    pub multi_failed: bool,
+    /// Keys WATCHed for the next EXEC.
+    pub watches: Vec<Watch>,
 }
 
 impl Session {

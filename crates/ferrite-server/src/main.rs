@@ -9,6 +9,7 @@ mod cmd;
 mod config;
 mod conn;
 mod core;
+mod gate;
 mod server;
 #[cfg(target_os = "linux")]
 mod uring_core;
