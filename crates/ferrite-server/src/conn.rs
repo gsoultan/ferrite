@@ -135,6 +135,58 @@ impl Conn {
         }
     }
 
+    /// Record where this connection lives, for pub/sub delivery.
+    pub fn set_home(&mut self, home: crate::pubsub::Home) {
+        self.sess.home = Some(home);
+    }
+
+    /// Move pub/sub messages from `mb` into the output. Close if the
+    /// subscriber fell too far behind. Mail for an earlier connection in
+    /// the same slot is dropped.
+    pub fn take_mail(&mut self, mb: &crate::pubsub::Mailbox) -> Status {
+        if mb.client != self.sess.id {
+            return Status::Open;
+        }
+        if mb.drain_into(&mut self.out) {
+            Status::Open
+        } else {
+            Status::Close
+        }
+    }
+
+    /// Run the blocked command of `client` again: one of its keys was
+    /// written, or its time ran out. Once it has replied, the commands
+    /// that arrived meanwhile run.
+    pub fn retry_blocked(&mut self, srv: &Server, scratch: &mut Scratch, client: u64) -> Status {
+        if self.sess.id != client {
+            return Status::Open;
+        }
+        let Some(mut blocked) = self.sess.blocked.take() else {
+            return Status::Open;
+        };
+        let args = std::mem::take(&mut blocked.args);
+        self.sess.retry = Some(blocked.deadline);
+        // The old wait ends before the command may start a new one.
+        drop(blocked);
+        {
+            let _gate = srv.gate.shared();
+            let args: Vec<&[u8]> = args.iter().map(Vec::as_slice).collect();
+            cmd::execute(
+                &mut cmd::Ctx {
+                    srv,
+                    sess: &mut self.sess,
+                },
+                &args,
+                &mut self.out,
+            );
+        }
+        self.sess.retry = None;
+        if self.sess.blocked.is_none() && self.filled > 0 && !self.closing {
+            return self.serve_buffered(srv, scratch);
+        }
+        Status::Open
+    }
+
     pub fn fd(&self) -> RawFd {
         self.socket.as_raw_fd()
     }
@@ -413,6 +465,10 @@ impl Conn {
         let mut commands = 0u64;
         let mut status = Status::Open;
         'batches: loop {
+            // A blocked client's next commands wait for its blocking one.
+            if self.sess.blocked.is_some() {
+                break;
+            }
             if self.make_room() == Status::Close {
                 status = Status::Close;
                 break;
@@ -463,6 +519,8 @@ impl Conn {
                 }
                 srv.db.prefetch_batch(keys.get(..n).unwrap_or_default());
             }
+            // One shared hold on the gate for the batch (see `gate`).
+            let _gate = srv.gate.shared();
             for i in 0..starts.len() {
                 if i > 0 && self.pending_output() >= MAX_PENDING_OUTPUT {
                     if self.make_room() == Status::Close {
@@ -497,6 +555,12 @@ impl Conn {
                     Step::Continue
                 });
                 match step {
+                    Step::Continue if self.sess.blocked.is_some() => {
+                        // Keep the commands after it for later.
+                        consumed = starts.get(i + 1).map_or(parsed, |s| s.0);
+                        self.parser.reset();
+                        break 'batches;
+                    }
                     Step::Continue => {}
                     Step::Quit => {
                         self.closing = true;

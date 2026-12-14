@@ -1,7 +1,7 @@
 //! How a key, its value and its deadline are packed into one byte string.
 //!
 //! ```text
-//! flags (1 byte) | access (2 bytes) | key length (varint)
+//! flags (1 byte: bit 0 TTL, bits 1-3 kind) | access (2 bytes) | key length (varint)
 //! | value length (varint) | deadline (8 bytes, only if flags has TTL)
 //! | key | value
 //! ```
@@ -9,13 +9,33 @@
 //! A 16-byte key with a 3-byte value takes 24 bytes. Lengths are LEB128
 //! varints, so short ones take one byte. The deadline is in clock ticks
 //! (see [`crate::clock`]); 0 means none. `access` records recent use for
-//! LRU and LFU eviction (see [`crate::access`]).
+//! LRU and LFU eviction (see [`crate::access`]). A key that holds a
+//! collection has kind other than string, and its value is the 4-byte id
+//! of the collection in its shard (see [`crate::types`]).
 
 use std::time::Instant;
 
 use crate::clock;
+use crate::types::{Kind, Object};
 
 const TTL: u8 = 1;
+const KIND_SHIFT: u8 = 1;
+const KIND_MASK: u8 = 0b1110;
+
+/// The flags byte for a deadline and a kind.
+pub(crate) fn flags(ttl: u64, kind: Kind) -> u8 {
+    (if ttl == 0 { 0 } else { TTL }) | (kind.code() << KIND_SHIFT)
+}
+
+/// The kind recorded in a flags byte.
+pub(crate) fn kind_of(flags: u8) -> Kind {
+    Kind::from_code((flags & KIND_MASK) >> KIND_SHIFT).unwrap_or(Kind::String)
+}
+
+/// `flags` with its kind replaced.
+pub(crate) fn with_kind(flags: u8, kind: Kind) -> u8 {
+    (flags & !KIND_MASK) | (kind.code() << KIND_SHIFT)
+}
 
 /// Bytes a varint takes for `n`.
 pub(crate) fn varint_len(n: usize) -> usize {
@@ -75,10 +95,11 @@ pub(crate) fn write_header(
     value_len: usize,
     ttl: u64,
     access: u16,
+    kind: Kind,
 ) -> usize {
     if let Some(f) = buf.get_mut(..FIXED) {
         let [a0, a1] = access.to_le_bytes();
-        f.copy_from_slice(&[if ttl == 0 { 0 } else { TTL }, a0, a1]);
+        f.copy_from_slice(&[flags(ttl, kind), a0, a1]);
     }
     let mut at = FIXED;
     at += put_varint(buf.get_mut(at..).unwrap_or_default(), key_len);
@@ -103,6 +124,7 @@ pub(crate) struct Layout {
     pub value_len: usize,
     pub ttl: u64,
     pub access: u16,
+    pub kind: Kind,
 }
 
 impl Layout {
@@ -139,6 +161,7 @@ impl Layout {
             value_len,
             ttl,
             access,
+            kind: kind_of(flags),
         };
         (l.end()? <= buf.len()).then_some(l)
     }
@@ -169,8 +192,8 @@ impl Layout {
 }
 
 /// Pack a whole entry into `buf`, which must hold [`packed_len`] bytes.
-pub(crate) fn pack(buf: &mut [u8], key: &[u8], value: &[u8], ttl: u64, access: u16) {
-    let h = write_header(buf, key.len(), value.len(), ttl, access);
+pub(crate) fn pack(buf: &mut [u8], key: &[u8], value: &[u8], ttl: u64, access: u16, kind: Kind) {
+    let h = write_header(buf, key.len(), value.len(), ttl, access, kind);
     if let Some(dst) = buf.get_mut(h..h + key.len()) {
         dst.copy_from_slice(key);
     }
@@ -185,15 +208,30 @@ pub(crate) fn pack(buf: &mut [u8], key: &[u8], value: &[u8], ttl: u64, access: u
 pub struct EntryRef<'a> {
     value: &'a [u8],
     ttl: u64,
+    kind: Kind,
 }
 
 impl<'a> EntryRef<'a> {
-    pub(crate) fn new(value: &'a [u8], ttl: u64) -> Self {
-        EntryRef { value, ttl }
+    pub(crate) fn new(value: &'a [u8], ttl: u64, kind: Kind) -> Self {
+        EntryRef { value, ttl, kind }
     }
 
+    /// The string value. For a collection this is its id in the shard;
+    /// check [`kind`](Self::kind) first.
     pub fn value(&self) -> &'a [u8] {
         self.value
+    }
+
+    pub fn kind(&self) -> Kind {
+        self.kind
+    }
+
+    /// The id of the collection this entry holds.
+    pub(crate) fn object_id(&self) -> Option<u32> {
+        if self.kind == Kind::String {
+            return None;
+        }
+        Some(u32::from_le_bytes(self.value.try_into().ok()?))
     }
 
     pub fn expires_at(&self) -> Option<Instant> {
@@ -208,23 +246,57 @@ impl<'a> EntryRef<'a> {
         self.ttl != 0 && self.ttl <= now
     }
 
-    /// An owned copy.
+    /// An owned copy of a string entry. A collection's copy has an empty
+    /// value and no collection: take it with a removal instead.
     pub fn to_owned(&self) -> Entry {
         Entry {
-            value: self.value.to_vec(),
+            value: if self.kind == Kind::String {
+                self.value.to_vec()
+            } else {
+                Vec::new()
+            },
             expires_at: self.expires_at(),
+            object: None,
         }
     }
 }
 
-/// A value with its optional deadline, owned (returned by removals).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A value with its optional deadline, owned (returned by removals). A
+/// removed collection comes with it, so RENAME can move it.
+#[derive(Debug, Clone)]
 pub struct Entry {
     value: Vec<u8>,
     expires_at: Option<Instant>,
+    object: Option<Object>,
+}
+
+impl PartialEq for Entry {
+    /// Strings compare by value and deadline; collections never compare equal.
+    fn eq(&self, o: &Self) -> bool {
+        self.object.is_none()
+            && o.object.is_none()
+            && self.value == o.value
+            && self.expires_at == o.expires_at
+    }
 }
 
 impl Entry {
+    pub(crate) fn with_object(object: Object, expires_at: Option<Instant>) -> Self {
+        Entry {
+            value: Vec::new(),
+            expires_at,
+            object: Some(object),
+        }
+    }
+
+    pub(crate) fn into_parts(self) -> (Vec<u8>, Option<Instant>, Option<Object>) {
+        (self.value, self.expires_at, self.object)
+    }
+
+    pub fn kind(&self) -> Kind {
+        self.object.as_ref().map_or(Kind::String, Object::kind)
+    }
+
     pub fn value(&self) -> &[u8] {
         &self.value
     }
@@ -265,9 +337,10 @@ mod tests {
         ] {
             let len = packed_len(key.len(), value.len(), ttl);
             let mut buf = vec![0xAA; len + 5];
-            pack(&mut buf, key, value, ttl, 0xBEEF);
+            pack(&mut buf, key, value, ttl, 0xBEEF, Kind::Set);
             let l = Layout::read(&buf).unwrap();
             assert_eq!(l.access, 0xBEEF);
+            assert_eq!(l.kind, Kind::Set);
             assert_eq!(l.end(), Some(len));
             assert_eq!(l.key(&buf), key);
             assert_eq!(l.value(&buf), value);

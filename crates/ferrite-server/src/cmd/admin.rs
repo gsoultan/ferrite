@@ -9,7 +9,13 @@ use ferrite_store::glob;
 use super::{COMMANDS, Ctx, is, not_integer, parse_i64, shorten, syntax_error, wrong_args};
 use crate::config::apply_setting;
 
-pub fn ping(_cx: &mut Ctx<'_>, a: &[&[u8]], out: &mut Vec<u8>) {
+pub fn ping(cx: &mut Ctx<'_>, a: &[&[u8]], out: &mut Vec<u8>) {
+    if !cx.sess.resp3 && cx.sess.subscriptions() > 0 {
+        // Subscribed clients get PING back in the shape of a message.
+        reply::array_len(out, 2);
+        reply::bulk(out, b"pong");
+        return reply::bulk(out, a.get(1).copied().unwrap_or_default());
+    }
     match a {
         [_] => reply::simple(out, "PONG"),
         [_, msg] => reply::bulk(out, msg),
@@ -72,9 +78,10 @@ pub fn auth(cx: &mut Ctx<'_>, a: &[&[u8]]) -> Frame {
 /// Only RESP2 is supported for now.
 pub fn hello(cx: &mut Ctx<'_>, a: &[&[u8]]) -> Frame {
     let mut rest = a.get(1..).unwrap_or_default();
+    let mut proto = None;
     if let Some((ver, tail)) = rest.split_first() {
         match parse_i64(ver) {
-            Some(2) => {}
+            Some(n @ (2 | 3)) => proto = Some(n == 3),
             Some(_) => return Frame::err("NOPROTO unsupported protocol version"),
             None => return Frame::err("ERR Protocol version is not an integer or out of range"),
         }
@@ -101,22 +108,28 @@ pub fn hello(cx: &mut Ctx<'_>, a: &[&[u8]]) -> Frame {
             "NOAUTH HELLO must be called with the client already authenticated, otherwise the HELLO <proto> AUTH <user> <pass> option can be used to authenticate the client and select the RESP protocol version at the same time",
         );
     }
+    // The reply below already uses the new protocol.
+    if let Some(resp3) = proto {
+        cx.sess.resp3 = resp3;
+        if let Some(subs) = &cx.sess.subs {
+            subs.mailbox().set_resp3(resp3);
+        }
+    }
     let s = |v: &str| Frame::Bulk(v.as_bytes().to_vec());
-    Frame::Array(vec![
-        s("server"),
-        s("ferrite"),
-        s("version"),
-        s(env!("CARGO_PKG_VERSION")),
-        s("proto"),
-        Frame::Integer(2),
-        s("id"),
-        Frame::Integer(i64::try_from(cx.sess.id).unwrap_or(i64::MAX)),
-        s("mode"),
-        s("standalone"),
-        s("role"),
-        s("master"),
-        s("modules"),
-        Frame::Array(vec![]),
+    Frame::Map(vec![
+        (s("server"), s("ferrite")),
+        (s("version"), s(env!("CARGO_PKG_VERSION"))),
+        (
+            s("proto"),
+            Frame::Integer(if cx.sess.resp3 { 3 } else { 2 }),
+        ),
+        (
+            s("id"),
+            Frame::Integer(i64::try_from(cx.sess.id).unwrap_or(i64::MAX)),
+        ),
+        (s("mode"), s("standalone")),
+        (s("role"), s("master")),
+        (s("modules"), Frame::Array(vec![])),
     ])
 }
 
@@ -163,9 +176,10 @@ pub fn info(cx: &mut Ctx<'_>, a: &[&[u8]]) -> Frame {
     }
     if show("clients") {
         out.push_str(&format!(
-            "# Clients\r\nconnected_clients:{}\r\nmaxclients:{}\r\n\r\n",
+            "# Clients\r\nconnected_clients:{}\r\nmaxclients:{}\r\nblocked_clients:{}\r\n\r\n",
             st.connected_clients.load(Ordering::Relaxed),
             srv.settings.maxclients(),
+            srv.blocking.count(),
         ));
     }
     if show("memory") {
@@ -177,6 +191,21 @@ pub fn info(cx: &mut Ctx<'_>, a: &[&[u8]]) -> Frame {
             human(used),
             human(max),
             srv.settings.policy_name(),
+        ));
+    }
+    if show("persistence") {
+        let p = &srv.persist;
+        out.push_str(&format!(
+            "# Persistence\r\nloading:0\r\nrdb_changes_since_last_save:{}\r\n\
+             rdb_bgsave_in_progress:{}\r\nrdb_last_save_time:{}\r\nrdb_last_bgsave_status:{}\r\n\
+             aof_enabled:{}\r\naof_rewrite_in_progress:{}\r\naof_current_size:{}\r\n\r\n",
+            p.changes_since_save(),
+            u8::from(p.bgsave_running()),
+            p.last_save(),
+            if p.last_save_ok() { "ok" } else { "err" },
+            u8::from(p.aof_enabled()),
+            u8::from(p.aof_rewriting()),
+            p.aof_size(),
         ));
     }
     if show("stats") {
@@ -242,11 +271,13 @@ pub fn config(cx: &mut Ctx<'_>, a: &[&[u8]]) -> Frame {
                 .iter()
                 .any(|p| glob::matches(&p.to_ascii_lowercase(), name.as_bytes()))
             {
-                out.push(Frame::Bulk(name.as_bytes().to_vec()));
-                out.push(Frame::Bulk(value.into_bytes()));
+                out.push((
+                    Frame::Bulk(name.as_bytes().to_vec()),
+                    Frame::Bulk(value.into_bytes()),
+                ));
             }
         }
-        Frame::Array(out)
+        Frame::Map(out)
     } else if is(sub, "SET") {
         if args.is_empty() || args.len() % 2 != 0 {
             return wrong_args("config|set");
@@ -411,7 +442,7 @@ mod tests {
             Frame::Bulk(b"app".to_vec())
         );
         assert!(
-            matches!(run(&srv, &mut s, "HELLO 3"), Frame::Error(e) if e.starts_with("NOPROTO"))
+            matches!(run(&srv, &mut s, "HELLO 4"), Frame::Error(e) if e.starts_with("NOPROTO"))
         );
         assert!(matches!(run(&srv, &mut s, "HELLO 2"), Frame::Array(_)));
         let Frame::Bulk(info) = run(&srv, &mut s, "INFO") else {

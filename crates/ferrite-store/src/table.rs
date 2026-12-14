@@ -21,6 +21,7 @@ use crate::KeyHashBuilder;
 use crate::arena::{Arena, Handle, SMALL_MAX};
 use crate::entry::{self, EntryRef, Layout};
 use crate::prefetch;
+use crate::types::Kind;
 
 const GROUP: usize = 8;
 const EMPTY: u8 = 0xFF;
@@ -224,7 +225,7 @@ impl Table {
                     if let Some(l) = Layout::read(b)
                         && l.key(b) == key
                     {
-                        let e = EntryRef::new(l.value(b), l.ttl);
+                        let e = EntryRef::new(l.value(b), l.ttl, l.kind);
                         return Some((Pos { group: g, slot }, e));
                     }
                 }
@@ -243,7 +244,7 @@ impl Table {
     pub fn entry(&self, pos: Pos) -> Option<EntryRef<'_>> {
         let b = self.arena.bytes(self.handle(pos)?);
         let l = Layout::read(b)?;
-        Some(EntryRef::new(l.value(b), l.ttl))
+        Some(EntryRef::new(l.value(b), l.ttl, l.kind))
     }
 
     pub fn get(&self, key: &[u8]) -> Option<EntryRef<'_>> {
@@ -280,6 +281,15 @@ impl Table {
                 .get_mut(entry::ACCESS_AT..entry::ACCESS_AT + 2)
         {
             dst.copy_from_slice(&access.to_le_bytes());
+        }
+    }
+
+    /// Record what the entry at `pos` holds.
+    pub fn set_kind(&mut self, pos: Pos, kind: Kind) {
+        if let Some(h) = self.handle(pos)
+            && let Some(f) = self.arena.bytes_mut(h).first_mut()
+        {
+            *f = entry::with_kind(*f, kind);
         }
     }
 
@@ -329,12 +339,19 @@ impl Table {
 
     /// Add `key`, which must not be present. Returns where it went, or
     /// `None` if the arena is full (see [`Arena::alloc`]).
-    pub fn insert_new(&mut self, key: &[u8], value: &[u8], ttl: u64, access: u16) -> Option<Pos> {
+    pub fn insert_new(
+        &mut self,
+        key: &[u8],
+        value: &[u8],
+        ttl: u64,
+        access: u16,
+        kind: Kind,
+    ) -> Option<Pos> {
         let hash = self.hasher.hash_bytes(key);
         let h = self
             .arena
             .alloc(entry::packed_len(key.len(), value.len(), ttl))?;
-        entry::pack(self.arena.bytes_mut(h), key, value, ttl, access);
+        entry::pack(self.arena.bytes_mut(h), key, value, ttl, access, kind);
         if self.growth_left == 0 {
             self.resize();
         }
@@ -425,7 +442,7 @@ impl Table {
         let after = self.arena.footprint(h);
         let delta = signed(after) - signed(before);
         let b = self.arena.bytes_mut(h);
-        entry::write_header(b, key_len, value_len, ttl, old.access);
+        entry::write_header(b, key_len, value_len, ttl, old.access, old.kind);
         Some((delta, b.get_mut(header + key_len..total)?))
     }
 
@@ -529,7 +546,7 @@ impl Table {
                 let l = Layout::read(b)?;
                 Some((
                     l.key(b),
-                    EntryRef::new(l.value(b), l.ttl),
+                    EntryRef::new(l.value(b), l.ttl, l.kind),
                     Pos { group: gi, slot: i },
                 ))
             })
@@ -557,7 +574,7 @@ mod tests {
                 t.reshape(p, v.len(), ttl).unwrap().1.copy_from_slice(v);
             }
             None => {
-                t.insert_new(key, v, 0, 0).unwrap();
+                t.insert_new(key, v, 0, 0, Kind::String).unwrap();
             }
         }
     }
@@ -596,7 +613,7 @@ mod tests {
         let mut t = table();
         assert!(t.get(b"a").is_none());
         assert!(t.find(b"a").is_none());
-        let p = t.insert_new(b"a", b"1", 0, 0).unwrap();
+        let p = t.insert_new(b"a", b"1", 0, 0, Kind::String).unwrap();
         assert_eq!(t.find(b"a"), Some(p));
         assert_eq!(value(&t, b"a"), Some(b"1".to_vec()));
         // Grow the value through every storage: chunk, bigger chunk, own
@@ -638,7 +655,8 @@ mod tests {
         let mut t = table();
         for i in 0..50_000u32 {
             let k = format!("key:{i}");
-            t.insert_new(k.as_bytes(), k.as_bytes(), 0, 0).unwrap();
+            t.insert_new(k.as_bytes(), k.as_bytes(), 0, 0, Kind::String)
+                .unwrap();
         }
         assert_eq!(t.len(), 50_000);
         // Never more than 7/8 full, never less than 7/16.
@@ -659,7 +677,8 @@ mod tests {
         let mut t = table();
         for i in 0..200_000u32 {
             let k = format!("k{i}");
-            t.insert_new(k.as_bytes(), b"v", 0, 0).unwrap();
+            t.insert_new(k.as_bytes(), b"v", 0, 0, Kind::String)
+                .unwrap();
             if i >= 100 {
                 let gone = format!("k{}", i - 100);
                 assert!(del(&mut t, gone.as_bytes()).is_some());

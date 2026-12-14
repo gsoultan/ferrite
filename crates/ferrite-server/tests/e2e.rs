@@ -417,3 +417,503 @@ fn more_clients_than_receive_buffers_are_all_served() {
     let mut c = server.connect();
     roundtrip(&mut c, b"DBSIZE\r\n", b":6000\r\n");
 }
+
+#[test]
+fn collections_over_tcp() {
+    let server = Server::start();
+    let mut c = server.connect();
+    roundtrip(
+        &mut c,
+        b"RPUSH l a b c\r\nLRANGE l 0 -1\r\nHSET h f v\r\nHGETALL h\r\n",
+        b":3\r\n*3\r\n$1\r\na\r\n$1\r\nb\r\n$1\r\nc\r\n:1\r\n*2\r\n$1\r\nf\r\n$1\r\nv\r\n",
+    );
+    roundtrip(
+        &mut c,
+        b"ZADD z 1.5 m\r\nZRANGE z 0 -1 WITHSCORES\r\nSADD s x\r\nSMEMBERS s\r\nGET l\r\n",
+        b":1\r\n*2\r\n$1\r\nm\r\n$3\r\n1.5\r\n:1\r\n*1\r\n$1\r\nx\r\n-WRONGTYPE Operation against a key holding the wrong kind of value\r\n",
+    );
+}
+
+#[test]
+fn collections_are_evicted_under_maxmemory() {
+    let server = Server::start_with(&["--maxmemory", "2mb", "--maxmemory-policy", "allkeys-lru"]);
+    let mut c = server.connect();
+    // Far more than 2 MB of list items, in many keys.
+    let mut batch = Vec::new();
+    for i in 0..200 {
+        batch.extend_from_slice(format!("RPUSH list{i}").as_bytes());
+        for j in 0..200 {
+            batch.extend_from_slice(format!(" item-{j:060}").as_bytes());
+        }
+        batch.extend_from_slice(b"\r\n");
+    }
+    c.write_all(&batch).unwrap();
+    let mut seen = Vec::new();
+    while seen.iter().filter(|&&b| b == b'\n').count() < 200 {
+        seen.extend(read_some(&mut c));
+    }
+    assert!(
+        !seen.starts_with(b"-"),
+        "{}",
+        String::from_utf8_lossy(&seen)
+    );
+    roundtrip(&mut c, b"DBSIZE\r\n", b":");
+    let reply = read_some(&mut c);
+    let n: usize = String::from_utf8_lossy(&reply).trim().parse().unwrap();
+    assert!(n > 0 && n < 200, "{n} keys left");
+}
+
+/// A client that sends inline commands and reads whole replies, rendered
+/// as text: `:1`, `$hello`, `nil`, `-ERR ...`, `[a,b]`.
+struct Client {
+    w: TcpStream,
+    r: BufReader<TcpStream>,
+}
+
+impl Client {
+    fn new(server: &Server) -> Client {
+        let w = server.connect();
+        let r = BufReader::new(w.try_clone().unwrap());
+        Client { w, r }
+    }
+
+    fn cmd(&mut self, line: &str) -> String {
+        self.w.write_all(format!("{line}\r\n").as_bytes()).unwrap();
+        self.reply()
+    }
+
+    fn reply(&mut self) -> String {
+        let mut line = String::new();
+        self.r.read_line(&mut line).unwrap();
+        let line = line.trim_end();
+        let (kind, rest) = line.split_at(1);
+        match kind {
+            "+" | "-" | ":" => line.to_string(),
+            "$" if rest == "-1" => "nil".into(),
+            "$" => {
+                let n: usize = rest.parse().unwrap();
+                let mut buf = vec![0; n + 2];
+                self.r.read_exact(&mut buf).unwrap();
+                format!("${}", String::from_utf8_lossy(&buf[..n]))
+            }
+            "*" if rest == "-1" => "nil".into(),
+            "*" => format!("[{}]", self.items(rest)),
+            // RESP3
+            "_" => "nil".into(),
+            "," => line.to_string(),
+            "~" => format!("~[{}]", self.items(rest)),
+            ">" => format!(">[{}]", self.items(rest)),
+            "%" => {
+                let n: usize = rest.parse().unwrap();
+                let pairs: Vec<String> = (0..n)
+                    .map(|_| format!("{}:{}", self.reply(), self.reply()))
+                    .collect();
+                format!("{{{}}}", pairs.join(","))
+            }
+            _ => panic!("unexpected reply {line:?}"),
+        }
+    }
+
+    fn items(&mut self, count: &str) -> String {
+        let n: usize = count.parse().unwrap();
+        let items: Vec<String> = (0..n).map(|_| self.reply()).collect();
+        items.join(",")
+    }
+}
+
+#[test]
+fn watch_makes_check_and_set_safe_across_clients() {
+    let server = Server::start_with(&["--threads", "4"]);
+    let clients = 8;
+    let rounds = 200;
+    std::thread::scope(|s| {
+        for _ in 0..clients {
+            s.spawn(|| {
+                let mut c = Client::new(&server);
+                let mut done = 0;
+                while done < rounds {
+                    c.cmd("WATCH counter");
+                    let v = c.cmd("GET counter");
+                    let n: u64 = v.strip_prefix('$').map_or(0, |n| n.parse().unwrap());
+                    c.cmd("MULTI");
+                    c.cmd(&format!("SET counter {}", n + 1));
+                    if c.cmd("EXEC") != "nil" {
+                        done += 1;
+                    }
+                }
+            });
+        }
+    });
+    let mut c = Client::new(&server);
+    assert_eq!(c.cmd("GET counter"), format!("${}", clients * rounds));
+}
+
+#[test]
+fn no_command_runs_inside_another_clients_exec() {
+    let server = Server::start_with(&["--threads", "4"]);
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        for _ in 0..3 {
+            s.spawn(|| {
+                let mut c = Client::new(&server);
+                for _ in 0..300 {
+                    c.cmd("MULTI");
+                    c.cmd("INCR x");
+                    c.cmd("INCR y");
+                    assert!(c.cmd("EXEC").starts_with("[:"));
+                }
+            });
+        }
+        let readers: Vec<_> = (0..3)
+            .map(|_| {
+                s.spawn(|| {
+                    let mut c = Client::new(&server);
+                    let mut reads = 0;
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) || reads == 0 {
+                        let r = c.cmd("MGET x y");
+                        let parts: Vec<&str> = r.trim_matches(['[', ']']).split(',').collect();
+                        assert_eq!(parts[0], parts[1], "{r}");
+                        reads += 1;
+                    }
+                })
+            })
+            .collect();
+        std::thread::sleep(Duration::from_millis(1500));
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        for r in readers {
+            r.join().unwrap();
+        }
+    });
+}
+
+#[test]
+fn published_messages_reach_subscribers_on_every_core() {
+    let server = Server::start_with(&["--threads", "4"]);
+    // Enough subscribers that they land on different cores.
+    let mut subs: Vec<Client> = (0..8).map(|_| Client::new(&server)).collect();
+    for (i, s) in subs.iter_mut().enumerate() {
+        if i % 2 == 0 {
+            assert_eq!(s.cmd("SUBSCRIBE news"), "[$subscribe,$news,:1]");
+        } else {
+            assert_eq!(s.cmd("PSUBSCRIBE n*"), "[$psubscribe,$n*,:1]");
+        }
+    }
+    let mut p = Client::new(&server);
+    for i in 0..100 {
+        assert_eq!(p.cmd(&format!("PUBLISH news m{i}")), ":8");
+    }
+    for (i, s) in subs.iter_mut().enumerate() {
+        for j in 0..100 {
+            let want = if i % 2 == 0 {
+                format!("[$message,$news,$m{j}]")
+            } else {
+                format!("[$pmessage,$n*,$news,$m{j}]")
+            };
+            assert_eq!(s.reply(), want);
+        }
+    }
+    drop(subs);
+    // Closed subscribers are gone from the registry.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while p.cmd("PUBLISH news x") != ":0" {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// A fresh, empty folder for one test's saved files.
+fn temp_dir(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("ferrite-e2e-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Write one key of each type, one with a TTL.
+fn write_every_type(c: &mut Client) {
+    for line in [
+        "SET s hello",
+        "SET counter 10",
+        "INCRBY counter 5",
+        "SET ttl v EX 1000",
+        "HSET h f1 v1 f2 v2",
+        "RPUSH l a b c",
+        "LPUSH l z",
+        "SADD set x y z",
+        "ZADD z 1 a 2.5 b -3 c",
+        "SET gone x",
+        "DEL gone",
+    ] {
+        assert!(!c.cmd(line).starts_with('-'), "{line}");
+    }
+}
+
+fn check_every_type(c: &mut Client) {
+    assert_eq!(c.cmd("GET s"), "$hello");
+    assert_eq!(c.cmd("GET counter"), "$15");
+    let ttl: i64 = c.cmd("TTL ttl")[1..].parse().unwrap();
+    assert!((990..=1000).contains(&ttl), "ttl {ttl}");
+    assert_eq!(c.cmd("HGET h f2"), "$v2");
+    assert_eq!(c.cmd("LRANGE l 0 -1"), "[$z,$a,$b,$c]");
+    assert_eq!(c.cmd("SCARD set"), ":3");
+    assert_eq!(c.cmd("ZRANGE z 0 -1 WITHSCORES"), "[$c,$-3,$a,$1,$b,$2.5]");
+    assert_eq!(c.cmd("EXISTS gone"), ":0");
+}
+
+#[test]
+fn snapshots_survive_a_restart() {
+    let dir = temp_dir("snapshot");
+    let d = dir.to_str().unwrap();
+    {
+        let server = Server::start_with(&["--dir", d]);
+        let mut c = Client::new(&server);
+        write_every_type(&mut c);
+        assert_eq!(c.cmd("SAVE"), "+OK");
+        let saved: u64 = c.cmd("LASTSAVE")[1..].parse().unwrap();
+        assert!(saved > 1_700_000_000);
+    }
+    {
+        let server = Server::start_with(&["--dir", d]);
+        let mut c = Client::new(&server);
+        check_every_type(&mut c);
+        // BGSAVE runs beside clients and replaces the file when done.
+        c.cmd("SET after bgsave");
+        assert_eq!(c.cmd("BGSAVE"), "+Background saving started");
+        while c
+            .cmd("INFO persistence")
+            .contains("rdb_bgsave_in_progress:1")
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    let server = Server::start_with(&["--dir", d]);
+    let mut c = Client::new(&server);
+    check_every_type(&mut c);
+    assert_eq!(c.cmd("GET after"), "$bgsave");
+    drop(server);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn the_append_only_log_survives_a_crash() {
+    let dir = temp_dir("aof");
+    let d = dir.to_str().unwrap();
+    let args = ["--dir", d, "--appendonly", "yes", "--appendfsync", "always"];
+    {
+        let server = Server::start_with(&args);
+        let mut c = Client::new(&server);
+        write_every_type(&mut c);
+        // Random pops are logged as the members they removed.
+        c.cmd("SADD pop a b c d e");
+        c.cmd("SPOP pop 2");
+        c.cmd("MULTI");
+        c.cmd("INCR tx");
+        c.cmd("INCR tx");
+        assert_eq!(c.cmd("EXEC"), "[:1,:2]");
+        // The server is killed without warning when `server` drops.
+    }
+    let aof = dir.join("appendonly.aof");
+    {
+        let server = Server::start_with(&args);
+        let mut c = Client::new(&server);
+        check_every_type(&mut c);
+        assert_eq!(c.cmd("SCARD pop"), ":3");
+        assert_eq!(c.cmd("GET tx"), "$2");
+        let members = c.cmd("SMEMBERS pop");
+        std::fs::write(dir.join("members"), members).unwrap();
+        // Rewriting replaces the log with a snapshot and keeps later writes.
+        assert_eq!(
+            c.cmd("BGREWRITEAOF"),
+            "+Background append only file rewriting started"
+        );
+        while c
+            .cmd("INFO persistence")
+            .contains("aof_rewrite_in_progress:1")
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        c.cmd("INCR tx");
+    }
+    assert!(std::fs::read(&aof).unwrap().starts_with(b"FERRITE-AOF\x01"));
+    // A crash in the middle of writing a command leaves part of it.
+    let mut f = std::fs::OpenOptions::new().append(true).open(&aof).unwrap();
+    f.write_all(b"*3\r\n$3\r\nSET\r\n$4\r\nhalf").unwrap();
+    drop(f);
+    {
+        let server = Server::start_with(&args);
+        let mut c = Client::new(&server);
+        check_every_type(&mut c);
+        assert_eq!(c.cmd("GET tx"), "$3");
+        assert_eq!(c.cmd("EXISTS half"), ":0");
+        let members = std::fs::read_to_string(dir.join("members")).unwrap();
+        assert_eq!(c.cmd("SMEMBERS pop"), members);
+        c.cmd("SET last one");
+    }
+    // The cut-off command was dropped, and later writes follow it cleanly.
+    let server = Server::start_with(&args);
+    let mut c = Client::new(&server);
+    assert_eq!(c.cmd("GET last"), "$one");
+    drop(server);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_damaged_append_only_log_stops_the_start() {
+    let dir = temp_dir("aof-damaged");
+    std::fs::write(
+        dir.join("appendonly.aof"),
+        b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n#garbage\r\n*1\r\n$4\r\nPING\r\n",
+    )
+    .unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ferrite"))
+        .args(["--port", "0", "--dir", dir.to_str().unwrap()])
+        .args(["--appendonly", "yes"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let started = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if started.elapsed() > Duration::from_secs(10) {
+            let _ = child.kill();
+            panic!("the server started on a damaged log");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(!status.success());
+    let mut err = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut err)
+        .unwrap();
+    assert!(err.contains("damaged"), "{err}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn resp3_after_hello_3() {
+    let server = Server::start();
+    let mut c = Client::new(&server);
+    assert_eq!(c.cmd("GET missing"), "nil");
+    let hello = c.cmd("HELLO 3");
+    assert!(hello.starts_with("{$server:$ferrite,"), "{hello}");
+    assert!(hello.contains("$proto::3"), "{hello}");
+    for (line, want) in [
+        ("GET missing", "nil"),
+        ("MGET missing", "[nil]"),
+        ("HSET h f v", ":1"),
+        ("HGETALL h", "{$f:$v}"),
+        ("HGETALL nothing", "{}"),
+        ("SADD s a", ":1"),
+        ("SMEMBERS s", "~[$a]"),
+        ("SINTER s", "~[$a]"),
+        ("ZADD z 1.5 a 2 b", ":2"),
+        ("ZSCORE z a", ",1.5"),
+        ("ZINCRBY z 1 b", ",3"),
+        ("ZRANGE z 0 -1 WITHSCORES", "[[$a,,1.5],[$b,,3]]"),
+        ("ZRANGE z 0 -1", "[$a,$b]"),
+        ("ZPOPMIN z", "[$a,,1.5]"),
+        ("ZPOPMAX z 5", "[[$b,,3]]"),
+        ("HRANDFIELD h 1 WITHVALUES", "[[$f,$v]]"),
+        ("CONFIG GET maxmemory", "{$maxmemory:$0}"),
+        ("INCRBYFLOAT f 1.5", "$1.5"),
+    ] {
+        assert_eq!(c.cmd(line), want, "{line}");
+    }
+    // Pub/sub messages are pushes, and other commands still work.
+    assert_eq!(c.cmd("SUBSCRIBE ch"), ">[$subscribe,$ch,:1]");
+    assert_eq!(c.cmd("GET missing"), "nil");
+    assert_eq!(c.cmd("PING"), "+PONG");
+    let mut p = Client::new(&server);
+    assert_eq!(p.cmd("PUBLISH ch hi"), ":1");
+    assert_eq!(c.reply(), ">[$message,$ch,$hi]");
+    // Back to RESP2.
+    assert!(c.cmd("HELLO 2").starts_with("[$server,$ferrite,"));
+    assert_eq!(p.cmd("PUBLISH ch again"), ":1");
+    assert_eq!(c.reply(), "[$message,$ch,$again]");
+    assert!(c.cmd("GET x").starts_with("-ERR Can't execute 'get'"));
+}
+
+#[test]
+fn blocking_pops_wait_for_writes_from_other_clients() {
+    let server = Server::start_with(&["--threads", "4"]);
+    let mut waiter = Client::new(&server);
+    let mut pusher = Client::new(&server);
+    // The waiter's next command waits behind its blocking one.
+    waiter.w.write_all(b"BLPOP q1 q2 0\r\nPING\r\n").unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(pusher.cmd("RPUSH q2 a b"), ":2");
+    assert_eq!(waiter.reply(), "[$q2,$a]");
+    assert_eq!(waiter.reply(), "+PONG");
+    assert_eq!(pusher.cmd("LRANGE q2 0 -1"), "[$b]");
+
+    // Data already there: no wait.
+    assert_eq!(waiter.cmd("BRPOP q2 0"), "[$q2,$b]");
+    // The timeout runs out: a null reply, after about that long.
+    let start = std::time::Instant::now();
+    assert_eq!(waiter.cmd("BLPOP q1 0.1"), "nil");
+    let took = start.elapsed();
+    assert!(
+        took >= Duration::from_millis(100) && took < Duration::from_secs(2),
+        "{took:?}"
+    );
+    assert_eq!(waiter.cmd("BLPOP q1 -1"), "-ERR timeout is negative");
+    assert_eq!(
+        waiter.cmd("BLPOP q1 abc"),
+        "-ERR timeout is not a float or out of range"
+    );
+
+    // Each waiter gets one item.
+    let mut waiters: Vec<Client> = (0..3).map(|_| Client::new(&server)).collect();
+    for w in &mut waiters {
+        w.w.write_all(b"BLPOP many 5\r\n").unwrap();
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(pusher.cmd("RPUSH many 1 2 3"), ":3");
+    let mut got: Vec<String> = waiters.iter_mut().map(Client::reply).collect();
+    got.sort();
+    assert_eq!(got, ["[$many,$1]", "[$many,$2]", "[$many,$3]"]);
+
+    // Moves, and sorted sets.
+    waiter
+        .w
+        .write_all(b"BLMOVE src dst RIGHT LEFT 5\r\n")
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(30));
+    pusher.cmd("RPUSH src x y");
+    assert_eq!(waiter.reply(), "$y");
+    assert_eq!(pusher.cmd("LRANGE dst 0 -1"), "[$y]");
+    waiter.w.write_all(b"BZPOPMIN z 5\r\n").unwrap();
+    std::thread::sleep(Duration::from_millis(30));
+    pusher.cmd("ZADD z 2 b 1 a");
+    assert_eq!(waiter.reply(), "[$z,$a,$1]");
+    assert_eq!(waiter.cmd("BZMPOP 1 1 z MAX COUNT 5"), "[$z,[[$b,$2]]]");
+    waiter
+        .w
+        .write_all(b"BLMPOP 5 2 l1 l2 RIGHT COUNT 2\r\n")
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(30));
+    pusher.cmd("RPUSH l2 a b c");
+    assert_eq!(waiter.reply(), "[$l2,[$c,$b]]");
+
+    // Inside MULTI nothing waits.
+    waiter.cmd("MULTI");
+    waiter.cmd("BLPOP nothing 0");
+    assert_eq!(waiter.cmd("EXEC"), "[nil]");
+
+    // A client that leaves while waiting takes nothing.
+    {
+        let mut gone = Client::new(&server);
+        gone.w.write_all(b"BLPOP left 0\r\n").unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    pusher.cmd("RPUSH left v");
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(pusher.cmd("LLEN left"), ":1");
+}

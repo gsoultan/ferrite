@@ -19,6 +19,64 @@ pub struct StartupConfig {
     pub threads: usize,
     pub io: Io,
     pub settings: InitialSettings,
+    pub persist: PersistConfig,
+}
+
+/// Where and how data is saved to disk.
+#[derive(Debug, Clone)]
+pub struct PersistConfig {
+    pub dir: std::path::PathBuf,
+    pub dbfilename: String,
+    /// Snapshot after `.0` seconds if at least `.1` writes happened.
+    pub save: Vec<(u64, u64)>,
+    pub appendonly: bool,
+    pub appendfilename: String,
+    pub appendfsync: Fsync,
+    /// Rewrite the log once it doubles (percent growth) past this size.
+    pub auto_aof_rewrite_percentage: u64,
+    pub auto_aof_rewrite_min_size: usize,
+}
+
+/// When the append-only log is flushed to the disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fsync {
+    /// After every write command, before its reply is sent.
+    Always,
+    /// Once a second, from a background thread.
+    EverySec,
+    /// When the operating system decides.
+    No,
+}
+
+impl Default for PersistConfig {
+    fn default() -> Self {
+        PersistConfig {
+            dir: ".".into(),
+            dbfilename: "dump.ferrite".into(),
+            save: Vec::new(),
+            appendonly: false,
+            appendfilename: "appendonly.aof".into(),
+            appendfsync: Fsync::EverySec,
+            auto_aof_rewrite_percentage: 100,
+            auto_aof_rewrite_min_size: 64 * 1024 * 1024,
+        }
+    }
+}
+
+/// Parse a `save` value: pairs of seconds and changes, or "" for none.
+fn parse_save(value: &str) -> Result<Vec<(u64, u64)>, String> {
+    let nums: Vec<u64> = value
+        .split_whitespace()
+        .map(|n| {
+            n.parse()
+                .map_err(|_| format!("invalid save value '{value}'"))
+        })
+        .collect::<Result<_, _>>()?;
+    if !nums.len().is_multiple_of(2) {
+        return Err("save takes pairs of <seconds> <changes>".into());
+    }
+    let (pairs, _) = nums.as_chunks::<2>();
+    Ok(pairs.iter().map(|[a, b]| (*a, *b)).collect())
 }
 
 /// How the cores do their socket I/O.
@@ -56,6 +114,7 @@ impl Default for StartupConfig {
                 maxmemory_policy: "noeviction".into(),
                 protected_mode: true,
             },
+            persist: PersistConfig::default(),
         }
     }
 }
@@ -132,10 +191,53 @@ impl StartupConfig {
                     _ => return Err(format!("io must be auto, uring or poll, got '{value}'")),
                 };
             }
+            "dir" => self.persist.dir = value.into(),
+            "dbfilename" => self.persist.dbfilename = file_name(value)?,
+            // Each `save` line adds rules, as in redis.conf; `save ""` clears them.
+            "save" => {
+                let rules = parse_save(value)?;
+                if rules.is_empty() {
+                    self.persist.save.clear();
+                } else {
+                    self.persist.save.extend(rules);
+                }
+            }
+            "appendonly" => self.persist.appendonly = parse_yes_no(value)?,
+            "appendfilename" => self.persist.appendfilename = file_name(value)?,
+            "appendfsync" => {
+                self.persist.appendfsync = match value.to_ascii_lowercase().as_str() {
+                    "always" => Fsync::Always,
+                    "everysec" => Fsync::EverySec,
+                    "no" => Fsync::No,
+                    _ => {
+                        return Err(format!(
+                            "appendfsync must be always, everysec or no, got '{value}'"
+                        ));
+                    }
+                };
+            }
+            "auto-aof-rewrite-percentage" => {
+                self.persist.auto_aof_rewrite_percentage = value
+                    .parse()
+                    .map_err(|_| format!("invalid auto-aof-rewrite-percentage '{value}'"))?;
+            }
+            "auto-aof-rewrite-min-size" => {
+                self.persist.auto_aof_rewrite_min_size = parse_memory(value)?;
+            }
             other => apply_setting(&mut self.settings, other, value)?,
         }
         Ok(())
     }
+}
+
+/// A file name inside `dir`: no path separators.
+fn file_name(s: &str) -> Result<String, String> {
+    if s.is_empty() || s.contains('/') || s.contains('\\') || s == "." || s == ".." {
+        return Err(format!(
+            "'{s}' must be a plain file name (set the folder with dir)"
+        ));
+    }
+    Ok(s.to_string())
 }
 
 fn parse_port(s: &str) -> Result<u16, String> {
@@ -232,6 +334,12 @@ OPTIONS (also valid as `name value` lines in a config file):
     --maxmemory-policy <name>   noeviction | allkeys-lru | allkeys-lfu | allkeys-random
                                 | volatile-lru | volatile-lfu | volatile-random | volatile-ttl
     --protected-mode <yes|no>   refuse remote clients when no password is set (default yes)
+    --dir <path>                folder for snapshot and log files (default .)
+    --dbfilename <name>         snapshot file (default dump.ferrite); loaded at start
+    --save \"<secs> <changes> ...\"  snapshot after <secs> if <changes> writes (default off)
+    --appendonly <yes|no>       log every write to the append-only file (default no)
+    --appendfilename <name>     append-only file (default appendonly.aof)
+    --appendfsync <always|everysec|no>  when the log reaches the disk (default everysec)
     --version                   print the version
 ",
         env!("CARGO_PKG_VERSION")
@@ -358,6 +466,20 @@ mod tests {
         assert_eq!(c.settings.maxmemory_policy, "allkeys-lru");
         assert!(!c.settings.protected_mode);
         assert!(c.apply_file("nonsense 1").is_err());
+    }
+
+    #[test]
+    fn persistence_settings() {
+        let mut c = StartupConfig::default();
+        c.apply_file("save 900 1 300 10\nappendonly yes\nappendfsync always\ndir /tmp\n")
+            .unwrap();
+        assert_eq!(c.persist.save, vec![(900, 1), (300, 10)]);
+        assert!(c.persist.appendonly);
+        assert_eq!(c.persist.appendfsync, Fsync::Always);
+        assert!(c.apply_file("save 900").is_err());
+        assert!(c.apply_file("dbfilename ../x").is_err());
+        c.apply_file("save \"\"").unwrap();
+        assert!(c.persist.save.is_empty());
     }
 
     #[test]

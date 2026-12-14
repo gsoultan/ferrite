@@ -11,14 +11,23 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+pub use ferrite_proto::fmt::write_double;
 use ferrite_proto::{Frame, reply};
 use ferrite_store::KeyHashBuilder;
 
 use crate::server::{Server, Session};
 
 mod admin;
+mod blocking;
+mod hashes;
 mod keys;
+mod lists;
+mod persist;
+mod pubsub;
+mod sets;
 mod strings;
+mod tx;
+mod zsets;
 
 /// What a handler gets to work with.
 pub struct Ctx<'a> {
@@ -39,6 +48,8 @@ enum Handler {
 const WRITE: u8 = 1; // changes data
 const DENYOOM: u8 = 2; // may grow memory: refused when over maxmemory
 const NOAUTH: u8 = 4; // allowed before AUTH
+const TX: u8 = 8; // runs at once inside MULTI instead of being queued
+const SUB: u8 = 16; // allowed while subscribed (RESP2)
 
 pub struct Spec {
     pub name: &'static str,
@@ -91,6 +102,113 @@ pub static COMMANDS: &[Spec] = &[
     cmd!("incrby", 3, WRITE | DENYOOM, direct strings::incrby),
     cmd!("decrby", 3, WRITE | DENYOOM, direct strings::decrby),
     cmd!("incrbyfloat", 3, WRITE | DENYOOM, strings::incrbyfloat),
+    // Hashes
+    cmd!("hset", -4, WRITE | DENYOOM, hashes::hset),
+    cmd!("hmset", -4, WRITE | DENYOOM, hashes::hmset),
+    cmd!("hsetnx", 4, WRITE | DENYOOM, hashes::hsetnx),
+    cmd!("hget", 3, 0, direct hashes::hget),
+    cmd!("hmget", -3, 0, hashes::hmget),
+    cmd!("hgetall", 2, 0, direct hashes::hgetall),
+    cmd!("hkeys", 2, 0, direct hashes::hkeys),
+    cmd!("hvals", 2, 0, direct hashes::hvals),
+    cmd!("hlen", 2, 0, hashes::hlen),
+    cmd!("hexists", 3, 0, hashes::hexists),
+    cmd!("hstrlen", 3, 0, hashes::hstrlen),
+    cmd!("hdel", -3, WRITE, hashes::hdel),
+    cmd!("hincrby", 4, WRITE | DENYOOM, hashes::hincrby),
+    cmd!("hincrbyfloat", 4, WRITE | DENYOOM, hashes::hincrbyfloat),
+    cmd!("hrandfield", -2, 0, hashes::hrandfield),
+    cmd!("hscan", -3, 0, hashes::hscan),
+    // Lists
+    cmd!("lpush", -3, WRITE | DENYOOM, lists::lpush),
+    cmd!("rpush", -3, WRITE | DENYOOM, lists::rpush),
+    cmd!("lpushx", -3, WRITE | DENYOOM, lists::lpushx),
+    cmd!("rpushx", -3, WRITE | DENYOOM, lists::rpushx),
+    cmd!("lpop", -2, WRITE, lists::lpop),
+    cmd!("rpop", -2, WRITE, lists::rpop),
+    cmd!("llen", 2, 0, lists::llen),
+    cmd!("lrange", 4, 0, direct lists::lrange),
+    cmd!("lindex", 3, 0, lists::lindex),
+    cmd!("lset", 4, WRITE | DENYOOM, lists::lset),
+    cmd!("lrem", 4, WRITE, lists::lrem),
+    cmd!("ltrim", 4, WRITE, lists::ltrim),
+    cmd!("linsert", 5, WRITE | DENYOOM, lists::linsert),
+    cmd!("lpos", -3, 0, lists::lpos),
+    cmd!("lmove", 5, WRITE | DENYOOM, lists::lmove),
+    cmd!("rpoplpush", 3, WRITE | DENYOOM, lists::rpoplpush),
+    cmd!("lmpop", -4, WRITE, lists::lmpop),
+    cmd!("blpop", -3, WRITE, direct blocking::blpop),
+    cmd!("brpop", -3, WRITE, direct blocking::brpop),
+    cmd!("blmove", 6, WRITE | DENYOOM, direct blocking::blmove),
+    cmd!("brpoplpush", 4, WRITE | DENYOOM, direct blocking::brpoplpush),
+    cmd!("blmpop", -5, WRITE, direct blocking::blmpop),
+    // Sets
+    cmd!("sadd", -3, WRITE | DENYOOM, sets::sadd),
+    cmd!("srem", -3, WRITE, sets::srem),
+    cmd!("smembers", 2, 0, direct sets::smembers),
+    cmd!("sismember", 3, 0, sets::sismember),
+    cmd!("smismember", -3, 0, sets::smismember),
+    cmd!("scard", 2, 0, sets::scard),
+    cmd!("spop", -2, WRITE, sets::spop),
+    cmd!("srandmember", -2, 0, sets::srandmember),
+    cmd!("smove", 4, WRITE, sets::smove),
+    cmd!("sinter", -2, 0, sets::sinter),
+    cmd!("sunion", -2, 0, sets::sunion),
+    cmd!("sdiff", -2, 0, sets::sdiff),
+    cmd!("sinterstore", -3, WRITE | DENYOOM, sets::sinterstore),
+    cmd!("sunionstore", -3, WRITE | DENYOOM, sets::sunionstore),
+    cmd!("sdiffstore", -3, WRITE | DENYOOM, sets::sdiffstore),
+    cmd!("sintercard", -3, 0, sets::sintercard),
+    cmd!("sscan", -3, 0, sets::sscan),
+    // Sorted sets
+    cmd!("zadd", -4, WRITE | DENYOOM, zsets::zadd),
+    cmd!("zincrby", 4, WRITE | DENYOOM, zsets::zincrby),
+    cmd!("zscore", 3, 0, zsets::zscore),
+    cmd!("zmscore", -3, 0, zsets::zmscore),
+    cmd!("zcard", 2, 0, zsets::zcard),
+    cmd!("zrem", -3, WRITE, zsets::zrem),
+    cmd!("zrank", -3, 0, zsets::zrank),
+    cmd!("zrevrank", -3, 0, zsets::zrevrank),
+    cmd!("zcount", 4, 0, zsets::zcount),
+    cmd!("zlexcount", 4, 0, zsets::zlexcount),
+    cmd!("zrange", -4, 0, direct zsets::zrange),
+    cmd!("zrevrange", -4, 0, direct zsets::zrevrange),
+    cmd!("zrangebyscore", -4, 0, direct zsets::zrangebyscore),
+    cmd!("zrevrangebyscore", -4, 0, direct zsets::zrevrangebyscore),
+    cmd!("zrangebylex", -4, 0, direct zsets::zrangebylex),
+    cmd!("zrevrangebylex", -4, 0, direct zsets::zrevrangebylex),
+    cmd!("zrangestore", -5, WRITE | DENYOOM, zsets::zrangestore),
+    cmd!("zremrangebyrank", 4, WRITE, zsets::zremrangebyrank),
+    cmd!("zremrangebyscore", 4, WRITE, zsets::zremrangebyscore),
+    cmd!("zremrangebylex", 4, WRITE, zsets::zremrangebylex),
+    cmd!("zpopmin", -2, WRITE, zsets::zpopmin),
+    cmd!("zpopmax", -2, WRITE, zsets::zpopmax),
+    cmd!("zmpop", -4, WRITE, zsets::zmpop),
+    cmd!("bzpopmin", -3, WRITE, direct blocking::bzpopmin),
+    cmd!("bzpopmax", -3, WRITE, direct blocking::bzpopmax),
+    cmd!("bzmpop", -5, WRITE, direct blocking::bzmpop),
+    cmd!("zrandmember", -2, 0, zsets::zrandmember),
+    cmd!("zscan", -3, 0, zsets::zscan),
+    cmd!("zunion", -3, 0, zsets::zunion),
+    cmd!("zinter", -3, 0, zsets::zinter),
+    cmd!("zdiff", -3, 0, zsets::zdiff),
+    cmd!("zunionstore", -4, WRITE | DENYOOM, zsets::zunionstore),
+    cmd!("zinterstore", -4, WRITE | DENYOOM, zsets::zinterstore),
+    cmd!("zdiffstore", -4, WRITE | DENYOOM, zsets::zdiffstore),
+    cmd!("zintercard", -3, 0, zsets::zintercard),
+    // Pub/sub
+    cmd!("subscribe", -2, SUB, direct pubsub::subscribe),
+    cmd!("psubscribe", -2, SUB, direct pubsub::psubscribe),
+    cmd!("unsubscribe", -1, SUB, direct pubsub::unsubscribe),
+    cmd!("punsubscribe", -1, SUB, direct pubsub::punsubscribe),
+    cmd!("publish", 3, 0, pubsub::publish),
+    cmd!("pubsub", -2, 0, pubsub::pubsub),
+    // Transactions
+    cmd!("multi", 1, TX, tx::multi),
+    cmd!("exec", 1, TX, direct tx::exec),
+    cmd!("discard", 1, TX, tx::discard),
+    cmd!("watch", -2, TX, tx::watch),
+    cmd!("unwatch", 1, TX, tx::unwatch),
     // Keys and TTLs
     cmd!("del", -2, WRITE, direct keys::del),
     cmd!("unlink", -2, WRITE, direct keys::del),
@@ -115,7 +233,7 @@ pub static COMMANDS: &[Spec] = &[
     cmd!("flushdb", -1, WRITE, keys::flush),
     cmd!("flushall", -1, WRITE, keys::flush),
     // Connection and server
-    cmd!("ping", -1, 0, direct admin::ping),
+    cmd!("ping", -1, SUB, direct admin::ping),
     cmd!("echo", 2, 0, direct admin::echo),
     cmd!("select", 2, 0, admin::select),
     cmd!("auth", -2, NOAUTH, admin::auth),
@@ -125,6 +243,11 @@ pub static COMMANDS: &[Spec] = &[
     cmd!("client", -2, 0, admin::client),
     cmd!("command", -1, 0, admin::command),
     cmd!("time", 1, 0, admin::time),
+    // Persistence
+    cmd!("save", 1, 0, persist::save),
+    cmd!("bgsave", -1, 0, persist::bgsave),
+    cmd!("lastsave", 1, 0, persist::lastsave),
+    cmd!("bgrewriteaof", 1, 0, persist::bgrewriteaof),
 ];
 
 type Table = HashMap<&'static [u8], &'static Spec, KeyHashBuilder>;
@@ -156,6 +279,7 @@ pub fn execute(cx: &mut Ctx<'_>, args: &[&[u8]], out: &mut Vec<u8>) {
         return reply::error(out, "ERR empty command");
     };
     let Some(spec) = lookup(name) else {
+        cx.sess.multi_failed |= cx.sess.multi.is_some();
         return unknown_command(args).encode(out);
     };
     if !cx.sess.authenticated && spec.flags & NOAUTH == 0 {
@@ -163,7 +287,23 @@ pub fn execute(cx: &mut Ctx<'_>, args: &[&[u8]], out: &mut Vec<u8>) {
     }
     let n = i32::try_from(args.len()).unwrap_or(i32::MAX);
     if (spec.arity > 0 && n != spec.arity) || (spec.arity < 0 && n < -spec.arity) {
+        cx.sess.multi_failed |= cx.sess.multi.is_some();
         return wrong_args(spec.name).encode(out);
+    }
+    if spec.flags & SUB == 0 && !cx.sess.resp3 && cx.sess.subscriptions() > 0 {
+        return reply::error(
+            out,
+            &format!(
+                "ERR Can't execute '{}': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context",
+                spec.name
+            ),
+        );
+    }
+    if spec.flags & TX == 0
+        && let Some(queue) = cx.sess.multi.as_mut()
+    {
+        queue.push(args.iter().map(|a| a.to_vec()).collect());
+        return reply::simple(out, "QUEUED");
     }
     if spec.flags & DENYOOM != 0 && !make_room(cx) {
         return reply::error(
@@ -171,10 +311,55 @@ pub fn execute(cx: &mut Ctx<'_>, args: &[&[u8]], out: &mut Vec<u8>) {
             "OOM command not allowed when used memory > 'maxmemory'.",
         );
     }
+    if spec.flags & WRITE != 0 && !cx.sess.replaying {
+        return run_write(cx, spec, args, out);
+    }
+    run(cx, spec, args, out);
+}
+
+fn run(cx: &mut Ctx<'_>, spec: &Spec, args: &[&[u8]], out: &mut Vec<u8>) {
     match spec.handler {
-        Handler::Frame(f) => f(cx, args).encode(out),
+        Handler::Frame(f) => {
+            let frame = f(cx, args);
+            frame.encode_as(out, cx.sess.resp3);
+        }
         Handler::Direct(f) => f(cx, args, out),
     }
+}
+
+/// Run a write command, counting it for the `save` rules and adding it to
+/// the append-only log if it succeeded. The log stays locked while the
+/// command runs, so the log has writes in the order they happened.
+fn run_write(cx: &mut Ctx<'_>, spec: &Spec, args: &[&[u8]], out: &mut Vec<u8>) {
+    let srv = cx.srv;
+    let p = &srv.persist;
+    let start = out.len();
+    let mut log = p.aof();
+    run(cx, spec, args, out);
+    // An error changed nothing; no reply yet means the command blocked.
+    if matches!(out.get(start), None | Some(b'-')) {
+        return;
+    }
+    if p.counts_writes() {
+        p.wrote();
+    }
+    if let Some(log) = log.as_mut() {
+        persist::log_write(
+            cx,
+            spec.name,
+            args,
+            out.get(start..).unwrap_or_default(),
+            log,
+        );
+        p.after_log(log);
+    }
+    drop(log);
+    srv.blocking.wrote(args.get(1..).unwrap_or_default());
+}
+
+/// Whether `name` is a command that changes data.
+pub fn is_write(name: &[u8]) -> bool {
+    lookup(name).is_some_and(|s| s.flags & WRITE != 0)
 }
 
 /// Call `f` with the arguments as a slice of byte slices into `buf`, using
@@ -223,6 +408,207 @@ pub fn wrong_args(name: &str) -> Frame {
     Frame::err(format!(
         "ERR wrong number of arguments for '{name}' command"
     ))
+}
+
+/// The value of a store call that fails with [`ferrite_store::WrongType`],
+/// or return the WRONGTYPE error from the handler.
+macro_rules! typed {
+    ($e:expr) => {
+        match $e {
+            Ok(v) => v,
+            Err(_) => return $crate::cmd::wrong_type(),
+        }
+    };
+}
+pub(crate) use typed;
+
+pub fn int(n: usize) -> Frame {
+    Frame::Integer(i64::try_from(n).unwrap_or(i64::MAX))
+}
+
+/// An array of bulk strings.
+pub fn bulks<B: AsRef<[u8]>>(items: impl IntoIterator<Item = B>) -> Frame {
+    Frame::Array(
+        items
+            .into_iter()
+            .map(|b| Frame::Bulk(b.as_ref().to_vec()))
+            .collect(),
+    )
+}
+
+pub fn fmt_double(f: f64) -> String {
+    let mut s = String::new();
+    let _ = write_double(&mut s, f);
+    s
+}
+
+/// Write a double: a bulk string in RESP2, a double in RESP3.
+pub fn push_double(out: &mut Vec<u8>, f: f64, resp3: bool) {
+    if resp3 {
+        reply::double3(out, f);
+    } else {
+        reply::double(out, f);
+    }
+}
+
+/// Write a null reply in the client's protocol.
+pub fn null(cx: &Ctx<'_>, out: &mut Vec<u8>) {
+    if cx.sess.resp3 {
+        reply::null3(out);
+    } else {
+        reply::null(out);
+    }
+}
+
+pub fn double(f: f64) -> Frame {
+    Frame::Double(f)
+}
+
+/// Parse a score: a float, `inf`, `+inf` or `-inf`; never NaN.
+pub fn parse_score(b: &[u8]) -> Option<f64> {
+    let s = std::str::from_utf8(b).ok()?;
+    if s.is_empty() || s.trim() != s {
+        return None;
+    }
+    let f = match s.to_ascii_lowercase().as_str() {
+        "inf" | "+inf" | "infinity" | "+infinity" => f64::INFINITY,
+        "-inf" | "-infinity" => f64::NEG_INFINITY,
+        _ => s.parse::<f64>().ok()?,
+    };
+    (!f.is_nan()).then_some(f)
+}
+
+/// The items `start..=end` of a sequence of `len`, with negative indexes
+/// counted from the end, as a half-open range. `None` if empty.
+pub fn index_range(start: i64, end: i64, len: usize) -> Option<(usize, usize)> {
+    let n = i64::try_from(len).unwrap_or(i64::MAX);
+    let start = if start < 0 { (start + n).max(0) } else { start };
+    let end = if end < 0 { end + n } else { end.min(n - 1) };
+    if start > end || start >= n {
+        return None;
+    }
+    let s = usize::try_from(start).ok()?;
+    let e = usize::try_from(end).ok()?;
+    Some((s, e + 1))
+}
+
+/// Random picks for HRANDFIELD, SRANDMEMBER and ZRANDMEMBER from a
+/// collection of `len` items: `count` distinct ones if positive (at most
+/// `len`), or `-count` that may repeat if negative. `random` picks one
+/// item from a seed in O(1); `all` lists every item; `id` tells items
+/// apart. Small counts sample, so a large collection is not walked.
+pub fn pick<T>(
+    len: usize,
+    count: i64,
+    seed: u64,
+    random: impl Fn(u64) -> Option<T>,
+    all: impl FnOnce() -> Vec<T>,
+    id: impl Fn(&T) -> &[u8],
+) -> Vec<T> {
+    let mut rng = seed | 1;
+    let mut next = move || {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+    if len == 0 || count == 0 {
+        return Vec::new();
+    }
+    let wanted = usize::try_from(count.unsigned_abs()).unwrap_or(usize::MAX);
+    if count < 0 {
+        return (0..wanted.min(MAX_PICKS))
+            .filter_map(|_| random(next()))
+            .collect();
+    }
+    if wanted.saturating_mul(3) >= len {
+        // A large share: shuffle the whole list (partial Fisher-Yates).
+        let mut items = all();
+        let wanted = wanted.min(items.len());
+        for i in 0..wanted {
+            let j = i + usize::try_from(next() % (items.len() - i) as u64).unwrap_or(0);
+            items.swap(i, j);
+        }
+        items.truncate(wanted);
+        return items;
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::with_capacity(wanted);
+    // At most a third of the items are wanted, so each try finds a new
+    // one with probability over 2/3; the bound only guards against a
+    // broken random source.
+    for _ in 0..wanted.saturating_mul(64) {
+        if out.len() == wanted {
+            break;
+        }
+        if let Some(x) = random(next())
+            && seen.insert(id(&x).to_vec())
+        {
+            out.push(x);
+        }
+    }
+    out
+}
+
+/// Most repeats a negative count may ask for, so one command cannot ask
+/// for an arbitrarily large reply.
+const MAX_PICKS: usize = 1 << 20;
+
+/// The options of HSCAN, SSCAN and ZSCAN.
+pub struct ScanOpts<'a> {
+    pattern: Option<&'a [u8]>,
+    pub no_values: bool,
+}
+
+impl<'a> ScanOpts<'a> {
+    /// Parse the cursor and options; `None` on a syntax error.
+    /// `novalues` allows HSCAN's NOVALUES.
+    pub fn parse(cursor: &[u8], opts: &[&'a [u8]], novalues: bool) -> Option<Self> {
+        std::str::from_utf8(cursor).ok()?.parse::<u64>().ok()?;
+        let mut out = ScanOpts {
+            pattern: None,
+            no_values: false,
+        };
+        let mut it = opts.iter();
+        while let Some(o) = it.next() {
+            if novalues && is(o, "NOVALUES") {
+                out.no_values = true;
+                continue;
+            }
+            let v = it.next()?;
+            if is(o, "MATCH") {
+                out.pattern = Some(*v);
+            } else if is(o, "COUNT") {
+                parse_i64(v).filter(|&n| n > 0)?;
+            } else {
+                return None;
+            }
+        }
+        Some(out)
+    }
+
+    pub fn matches(&self, item: &[u8]) -> bool {
+        self.pattern
+            .is_none_or(|p| ferrite_store::glob::matches(p, item))
+    }
+}
+
+/// A one-step scan reply: cursor 0 and every item.
+pub fn scan_reply(items: Vec<Vec<u8>>) -> Frame {
+    Frame::Array(vec![
+        Frame::Bulk(b"0".to_vec()),
+        Frame::Array(items.into_iter().map(Frame::Bulk).collect()),
+    ])
+}
+
+pub fn not_float() -> Frame {
+    Frame::err("ERR value is not a valid float")
+}
+
+pub const WRONGTYPE: &str = "WRONGTYPE Operation against a key holding the wrong kind of value";
+
+pub fn wrong_type() -> Frame {
+    Frame::err(WRONGTYPE)
 }
 
 pub fn syntax_error() -> Frame {
