@@ -401,8 +401,8 @@ impl Core {
 /// The receive side of a connection.
 struct Input<'a> {
     stream: &'a kinetio::net::TcpStream,
-    /// Armed while input is wanted; dropped (which cancels it) once enough
-    /// input waits unrun.
+    /// Created once input is wanted; paused while enough input waits
+    /// unrun. Never dropped early: that would discard received data.
     rx: Option<RecvStream<'a>>,
     /// The peer closed, or receiving failed.
     eof: bool,
@@ -420,10 +420,15 @@ impl Input<'_> {
             let wants = conn.wants_input();
             let buffered = conn.buffered();
             drop(conn);
-            if !wants && buffered >= PAUSE_INPUT {
+            let pause = !wants && buffered >= PAUSE_INPUT;
+            match &mut self.rx {
                 // Replies back up and enough input waits: stop receiving.
-                self.rx = None;
-                break;
+                // Pausing (not dropping) keeps what the kernel already
+                // took; it is still read below.
+                Some(rx) if pause && !rx.is_paused() => rx.pause(),
+                Some(rx) if !pause && rx.is_paused() => rx.resume(),
+                None if pause => break,
+                _ => {}
             }
             let rx = match &mut self.rx {
                 Some(rx) => rx,
