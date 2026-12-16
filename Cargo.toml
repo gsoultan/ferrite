@@ -11,9 +11,9 @@ repository = "https://github.com/gsoultan/ferrite"
 [workspace.dependencies]
 ferrite-proto = { path = "crates/ferrite-proto" }
 ferrite-store = { path = "crates/ferrite-store" }
-ferrite-io = { path = "crates/ferrite-io" }
-# Raw OS bindings for the reactor (epoll, kqueue, signals). Bindings only, no runtime.
-libc = "0.2.191"
+# The I/O runtime: one core per thread on io_uring, epoll or kqueue, and
+# signals. No dependencies of its own.
+kinetio = { git = "https://github.com/gsoultan/kinetio", branch = "claude/project-thread-ko6m3g", default-features = false }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

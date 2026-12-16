@@ -11,6 +11,11 @@ use ferrite_store::EvictionPolicy;
 
 pub const DEFAULT_PORT: u16 = 6380;
 
+/// Spinning this long before sleeping answers a client that sends its next
+/// request right away without a trip through the kernel's scheduler. An
+/// idle server does not spin.
+pub const DEFAULT_IO_SPIN_US: u64 = 50;
+
 /// Settings fixed at startup.
 #[derive(Debug, Clone)]
 pub struct StartupConfig {
@@ -18,6 +23,9 @@ pub struct StartupConfig {
     pub port: u16,
     pub threads: usize,
     pub io: Io,
+    /// How long an idle core keeps looking for new work before it sleeps
+    /// in the kernel, in microseconds.
+    pub io_spin_us: u64,
     pub settings: InitialSettings,
     pub persist: PersistConfig,
 }
@@ -107,6 +115,7 @@ impl Default for StartupConfig {
             port: DEFAULT_PORT,
             threads: std::thread::available_parallelism().map_or(1, |n| n.get()),
             io: Io::Auto,
+            io_spin_us: DEFAULT_IO_SPIN_US,
             settings: InitialSettings {
                 requirepass: None,
                 maxclients: 10_000,
@@ -190,6 +199,13 @@ impl StartupConfig {
                     "poll" | "epoll" | "kqueue" => Io::Poll,
                     _ => return Err(format!("io must be auto, uring or poll, got '{value}'")),
                 };
+            }
+            "io-spin" => {
+                self.io_spin_us = value
+                    .parse()
+                    .ok()
+                    .filter(|&n| n <= 10_000)
+                    .ok_or("io-spin must be between 0 and 10000 microseconds")?;
             }
             "dir" => self.persist.dir = value.into(),
             "dbfilename" => self.persist.dbfilename = file_name(value)?,
@@ -328,6 +344,8 @@ OPTIONS (also valid as `name value` lines in a config file):
     --threads <n>               worker threads (default: number of CPUs)
     --io <auto|uring|poll>      socket I/O: io_uring on Linux where allowed, else
                                 epoll or kqueue (default auto)
+    --io-spin <microseconds>    how long an idle core looks for new work before it
+                                sleeps; 0 uses the least CPU (default {DEFAULT_IO_SPIN_US})
     --requirepass <password>    require AUTH before other commands
     --maxclients <n>            maximum connected clients (default 10000)
     --maxmemory <size>          memory limit, e.g. 512mb, 2gb (default 0 = none)
@@ -447,6 +465,15 @@ mod tests {
         assert_eq!(c.port, 7000);
         assert_eq!(c.settings.maxmemory, 1024 * 1024 * 1024);
         assert_eq!(c.settings.requirepass.as_deref(), Some(&b"s3cret"[..]));
+    }
+
+    #[test]
+    fn io_spin_is_bounded() {
+        assert_eq!(StartupConfig::default().io_spin_us, DEFAULT_IO_SPIN_US);
+        let c = StartupConfig::from_args(&args("--io-spin 0")).unwrap();
+        assert_eq!(c.io_spin_us, 0);
+        assert!(StartupConfig::from_args(&args("--io-spin 20000")).is_err());
+        assert!(StartupConfig::from_args(&args("--io-spin -1")).is_err());
     }
 
     #[test]

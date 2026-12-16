@@ -41,7 +41,8 @@ ferrite ferrite.conf --threads 4
 | `bind` | `127.0.0.1` | `--bind 0.0.0.0:6380` also sets the port |
 | `port` | `6380` | |
 | `threads` | number of CPUs | worker threads, one event loop each |
-| `io` | `auto` | `uring` (io_uring, Linux 6.1+), `poll` (epoll or kqueue); `auto` uses io_uring where the kernel allows it (Docker's default seccomp profile does not) |
+| `io` | `auto` | `uring` (io_uring, Linux 5.11+), `poll` (epoll or kqueue); `auto` uses io_uring where the kernel allows it (Docker's default seccomp profile does not) |
+| `io-spin` | `50` | microseconds an idle core looks for new work before it sleeps; `0` uses the least CPU, higher answers back-to-back requests sooner |
 | `requirepass` | none | clients must `AUTH` first |
 | `protected-mode` | `yes` | with no password, only local clients may connect |
 | `maxclients` | `10000` | |
@@ -116,10 +117,10 @@ Not yet supported: Lua scripting, streams, multiple databases, replication and c
 Cargo.toml                 workspace: shared lints and release profile
 crates/
 ├── ferrite-server/        the `ferrite` binary
-│   ├── src/main.rs        startup: one core thread per CPU, the acceptor and the expiry sweeper
-│   ├── src/core.rs        a core's event loop on epoll or kqueue
-│   ├── src/uring_core.rs  a core's event loop on io_uring (Linux)
-│   ├── src/conn.rs        one connection: parse, run and reply, zero-copy from the read buffer
+│   ├── src/main.rs        startup: the cores, the acceptor, the expiry sweeper, shutdown signals
+│   ├── src/core.rs        a core: one task per connection and a mail task, on kinetio
+│   ├── src/wake.rs        waking a core's mail task from other threads
+│   ├── src/conn.rs        one connection: parse, run and reply, zero-copy from the receive buffer
 │   ├── src/config.rs      config file, flags and runtime settings
 │   ├── src/server.rs      shared server state and per-connection session
 │   ├── src/gate.rs        the gate that runs EXEC with no other command in between
@@ -132,17 +133,20 @@ crates/
 ├── ferrite-store/         the keyspace: 1024 shards, each an own Swiss-table over a size-class arena,
 │                          per-shard expiry heaps, memory accounting, LRU/LFU eviction, the
 │                          collection types, WATCH versions, the snapshot format
-└── ferrite-io/            the system-call layer: epoll, kqueue and io_uring, signal handling
 bench/compare.sh           quick redis-benchmark comparison against other servers
 docs/adr/                  architecture decision records
 ```
 
 Dependencies only point downward: the server uses proto and store; the store never sees sockets.
-See `docs/adr/0001-workspace-layout.md` for the rules.
+See `docs/adr/0001-workspace-layout.md` for the rules. Socket I/O and signals come from
+[kinetio](https://github.com/gsoultan/kinetio), a thread-per-core runtime with no dependencies of
+its own (see `docs/adr/0002-kinetio.md`).
 
-- **Thread per core.** Each core runs its own event loop (io_uring, epoll or kqueue) and owns its
-  connections for their whole life. With io_uring, one system call per wake-up submits every
-  connection's replies and receives and waits for the next completions.
+- **Thread per core.** Each core is one kinetio thread with its own io_uring ring (epoll or kqueue
+  where io_uring is missing) and owns its connections for their whole life. One system call per
+  turn of a core's loop submits every connection's replies and receives and waits for the next
+  completions. Receives are multishot into a per-core pool of buffers, so a waiting connection
+  holds no buffer.
 - **Zero-copy requests.** Commands run straight out of the read buffer; a request allocates
   nothing. Pipelined batches announce their keys first, so the memory they need loads in parallel.
 - **Sharded keyspace.** Keys hash (with a random per-process seed) into 1024 shards, each with its
@@ -220,8 +224,8 @@ The full plan is in the project's PRD, architecture and implementation plan docu
 - [x] **M1 Fast single-thread core** Zero-copy parsing, no allocations per request, own hash table
 - [x] **M2 Thread-per-core** One epoll or kqueue event loop per core, connections stay on their
       core; the keyspace stays lock-sharded (cross-core messaging is not needed so far)
-- [x] **M3 io_uring** Own io_uring runtime on Linux: multishot receives into provided buffers,
-      batched sends, epoll fallback
+- [x] **M3 io_uring** io_uring on Linux: multishot receives into provided buffers, batched
+      sends, epoll fallback (now through kinetio, see ADR 0002)
 - [x] **M4 Memory** Compact entries, size-class arena, real LRU/LFU eviction; gate: beat Dragonfly
       on every single-key benchmark (met at 1 and 2 cores, see Performance)
 

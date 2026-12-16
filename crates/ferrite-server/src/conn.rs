@@ -1,16 +1,12 @@
-//! One client connection as a state machine driven by readiness events.
+//! One client connection as a state machine, fed with received bytes and
+//! drained of replies by its task on the core (see `core`).
 //!
-//! Reads go into a buffer the core shares between all its connections, and
+//! Received bytes arrive in a buffer of the core's shared pool, and
 //! commands run straight out of it. A connection only gets a buffer of its
-//! own while it holds a half-received command, so an idle connection costs
-//! almost no memory and the hot buffer stays in the CPU cache. Replies are
-//! written once per wake-up. A short read means the socket is drained (it
-//! is edge-triggered), so a request costs one `read` and one `write`, with
-//! no extra read that would only return "would block".
+//! own while it holds a half-received command, or commands held back while
+//! its replies back up, so an idle connection costs almost no memory and
+//! the hot buffers stay in the CPU cache.
 
-use std::io::{ErrorKind, Read, Write};
-use std::net::TcpStream;
-use std::os::fd::{AsRawFd, RawFd};
 use std::sync::atomic::Ordering;
 
 use ferrite_proto::{Frame, MAX_BULK_LEN, ParseError, Parser, reply};
@@ -20,10 +16,6 @@ use crate::server::{Server, Session};
 
 /// The smallest private input buffer, and the size buffers shrink back to.
 const CHUNK: usize = 16 * 1024;
-
-/// Size of the read buffer each core shares between its connections. One
-/// read takes a whole pipelined batch, even of kilobyte values.
-pub const SHARED_READ_BUFFER: usize = 256 * 1024;
 
 /// Stop running commands while this many reply bytes wait to be sent, so a
 /// client that pipelines large reads but does not read replies cannot make
@@ -44,7 +36,6 @@ pub enum Status {
 }
 
 pub struct Conn {
-    socket: TcpStream,
     sess: Session,
     parser: Parser,
     /// A half-received command waiting for its rest: `input[..filled]`.
@@ -55,18 +46,12 @@ pub struct Conn {
     /// Replies not yet written are `out[sent..]`.
     out: Vec<u8>,
     sent: usize,
-    /// io_uring only: reply bytes handed to the kernel and not yet sent,
-    /// and an empty buffer to swap in for `out` while they are.
+    /// Reply bytes handed to the kernel and not yet sent, and an empty
+    /// buffer to swap in for `out` while they are.
     inflight: usize,
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     spare: Vec<u8>,
-    /// Output goes through io_uring: never write to the socket directly.
-    uring: bool,
     /// Close once the pending output is written.
     closing: bool,
-    /// Reading stopped because output backed up; data may be waiting in
-    /// the socket with no new edge coming for it.
-    paused: bool,
 }
 
 /// Commands parsed ahead of running them at most this many at a time, so
@@ -74,10 +59,8 @@ pub struct Conn {
 const BATCH: usize = 16;
 
 /// Buffers one core shares between all its connections. Nothing in them
-/// outlives the handling of one readiness event.
+/// outlives the handling of one batch of received bytes.
 pub struct Scratch {
-    /// Where socket reads land.
-    read: Vec<u8>,
     /// Per parsed command: its offset in the buffer and the index of its
     /// first argument range in `ranges`.
     starts: Vec<(usize, usize)>,
@@ -86,15 +69,8 @@ pub struct Scratch {
 }
 
 impl Scratch {
-    /// `read_buffer`: whether this core reads sockets itself (epoll and
-    /// kqueue) rather than through io_uring's buffers.
-    pub fn new(read_buffer: bool) -> Self {
+    pub fn new() -> Self {
         Scratch {
-            read: if read_buffer {
-                vec![0; SHARED_READ_BUFFER]
-            } else {
-                Vec::new()
-            },
             starts: Vec::with_capacity(BATCH),
             ranges: Vec::with_capacity(BATCH * 4),
         }
@@ -118,9 +94,8 @@ enum Step {
 }
 
 impl Conn {
-    pub fn new(socket: TcpStream, sess: Session, uring: bool) -> Self {
+    pub fn new(sess: Session) -> Self {
         Conn {
-            socket,
             sess,
             parser: Parser::new(),
             input: Vec::new(),
@@ -129,9 +104,7 @@ impl Conn {
             sent: 0,
             inflight: 0,
             spare: Vec::new(),
-            uring,
             closing: false,
-            paused: false,
         }
     }
 
@@ -187,18 +160,13 @@ impl Conn {
         Status::Open
     }
 
-    pub fn fd(&self) -> RawFd {
-        self.socket.as_raw_fd()
-    }
-
     fn pending_output(&self) -> usize {
         self.out.len().saturating_sub(self.sent) + self.inflight
     }
 
-    /// Run the commands in newly received bytes (io_uring). Bytes that do
-    /// not make a whole command yet, or that wait for output to drain, stay
-    /// in the connection's own buffer.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    /// Run the commands in newly received bytes. Bytes that do not make a
+    /// whole command yet, or that wait for output to drain, stay in the
+    /// connection's own buffer.
     pub fn feed(&mut self, srv: &Server, scratch: &mut Scratch, data: &[u8]) -> Status {
         if self.filled == 0 {
             let (status, consumed) =
@@ -226,8 +194,7 @@ impl Conn {
         self.serve_buffered(srv, scratch)
     }
 
-    /// Run commands held back while output was backed up (io_uring).
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    /// Run commands held back while output was backed up.
     pub fn resume(&mut self, srv: &Server, scratch: &mut Scratch) -> Status {
         if self.filled > 0 && !self.closing && self.pending_output() < MAX_PENDING_OUTPUT {
             return self.serve_buffered(srv, scratch);
@@ -235,27 +202,23 @@ impl Conn {
         Status::Open
     }
 
-    /// Whether to ask for more input now (io_uring).
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    /// Whether to ask for more input now.
     pub fn wants_input(&self) -> bool {
         !self.closing && self.pending_output() < MAX_PENDING_OUTPUT
     }
 
     /// Bytes received but not run yet.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn buffered(&self) -> usize {
         self.filled
     }
 
     /// Whether the connection has said goodbye and sent everything.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn finished(&self) -> bool {
         self.closing && self.pending_output() == 0
     }
 
-    /// The replies to send now, if any and none are on their way
-    /// (io_uring). They count as pending until [`sent`](Self::sent).
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    /// The replies to send now, if any and none are on their way. They
+    /// count as pending until [`sent`](Self::sent).
     pub fn take_output(&mut self) -> Option<Vec<u8>> {
         if self.inflight > 0 || self.out.is_empty() {
             return None;
@@ -267,7 +230,6 @@ impl Conn {
 
     /// The kernel sent `buf` up to `end`. Returns the rest if some is
     /// left, otherwise keeps the buffer for reuse.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn sent(&mut self, mut buf: Vec<u8>, end: usize) -> Option<(Vec<u8>, usize)> {
         if end < buf.len() {
             self.inflight = buf.len() - end;
@@ -279,137 +241,6 @@ impl Conn {
             self.spare = buf;
         }
         None
-    }
-
-    /// Stop both directions, so operations the kernel holds for this
-    /// socket finish.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub fn shutdown(&self) {
-        let _ = self.socket.shutdown(std::net::Shutdown::Both);
-    }
-
-    /// Handle a readiness event. `scratch` holds the core's shared
-    /// buffers; nothing in them outlives this call.
-    pub fn on_ready(
-        &mut self,
-        srv: &Server,
-        scratch: &mut Scratch,
-        readable: bool,
-        writable: bool,
-    ) -> Status {
-        if writable && self.pending_output() > 0 && self.flush() == Status::Close {
-            return Status::Close;
-        }
-        if self.closing {
-            return if self.pending_output() == 0 {
-                Status::Close
-            } else {
-                Status::Open
-            };
-        }
-        // Commands may be waiting in the buffer from before output filled
-        // up; run them now that there is room.
-        if self.pending_output() < MAX_PENDING_OUTPUT && self.filled > 0 {
-            if self.serve_buffered(srv, scratch) == Status::Close {
-                return Status::Close;
-            }
-            if self.flush() == Status::Close {
-                return Status::Close;
-            }
-        }
-        // Read on a new edge, or once output drains after a pause: data
-        // left in the socket then gets no new edge of its own.
-        if readable || (writable && self.paused) {
-            self.paused = false;
-            return self.read_and_serve(srv, scratch);
-        }
-        Status::Open
-    }
-
-    /// Write the replies buffered while serving this wake-up. Called by
-    /// the core after every ready connection has run its commands, so the
-    /// reads of one wake-up are not interleaved with the writes.
-    pub fn finish_wake(&mut self) -> Status {
-        if self.pending_output() == 0 {
-            return Status::Open;
-        }
-        if self.closing {
-            return self.flush_then_close();
-        }
-        self.flush()
-    }
-
-    fn read_and_serve(&mut self, srv: &Server, scratch: &mut Scratch) -> Status {
-        loop {
-            if self.closing || self.pending_output() >= MAX_PENDING_OUTPUT {
-                // The writable event resumes reading.
-                self.paused = true;
-                return Status::Open;
-            }
-            let drained = if self.filled == 0 {
-                // Nothing half-received: read into the shared buffer and
-                // run the commands where they landed.
-                let n = match self.socket.read(&mut scratch.read) {
-                    Ok(0) => return Status::Close,
-                    Ok(n) => n,
-                    Err(e) if e.kind() == ErrorKind::WouldBlock => return Status::Open,
-                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                    Err(_) => return Status::Close,
-                };
-                let Scratch {
-                    read,
-                    starts,
-                    ranges,
-                } = scratch;
-                let data = read.get(..n).unwrap_or_default();
-                let (status, consumed) = self.run_commands(srv, data, starts, ranges);
-                if status == Status::Close {
-                    return Status::Close;
-                }
-                self.keep_tail(data.get(consumed..).unwrap_or_default());
-                n < read.len()
-            } else {
-                // The rest of a half-received command goes after its start.
-                if self.filled == self.input.len() {
-                    if self.filled >= MAX_QUERY_BUFFER {
-                        Frame::err("ERR Protocol error: query buffer limit exceeded")
-                            .encode(&mut self.out);
-                        self.closing = true;
-                        return self.flush_then_close();
-                    }
-                    let grown = (self.input.len() * 2).clamp(CHUNK, MAX_QUERY_BUFFER + CHUNK);
-                    self.input.resize(grown, 0);
-                }
-                let space = self.input.len() - self.filled;
-                let Some(dst) = self.input.get_mut(self.filled..) else {
-                    return Status::Close;
-                };
-                let n = match self.socket.read(dst) {
-                    Ok(0) => return Status::Close,
-                    Ok(n) => n,
-                    Err(e) if e.kind() == ErrorKind::WouldBlock => return Status::Open,
-                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                    Err(_) => return Status::Close,
-                };
-                self.filled += n;
-                if self.serve_buffered(srv, scratch) == Status::Close {
-                    return Status::Close;
-                }
-                n < space
-            };
-            if self.closing {
-                return self.flush_then_close();
-            }
-            // A short read drained the socket; the next edge brings more.
-            // The replies stay buffered: the core writes them once it has
-            // served every ready connection (`finish_wake`).
-            if drained {
-                return Status::Open;
-            }
-            if self.flush() == Status::Close {
-                return Status::Close;
-            }
-        }
     }
 
     /// Keep what the shared buffer still holds for this connection (a
@@ -469,10 +300,6 @@ impl Conn {
             if self.sess.blocked.is_some() {
                 break;
             }
-            if self.make_room() == Status::Close {
-                status = Status::Close;
-                break;
-            }
             if self.pending_output() >= MAX_PENDING_OUTPUT {
                 break;
             }
@@ -523,17 +350,11 @@ impl Conn {
             let _gate = srv.gate.shared();
             for i in 0..starts.len() {
                 if i > 0 && self.pending_output() >= MAX_PENDING_OUTPUT {
-                    if self.make_room() == Status::Close {
-                        status = Status::Close;
-                        break 'batches;
-                    }
-                    if self.pending_output() >= MAX_PENDING_OUTPUT {
-                        // Leave the rest of the batch in the buffer; it is
-                        // parsed again once the client reads its replies.
-                        consumed = starts.get(i).map_or(parsed, |s| s.0);
-                        self.parser.reset();
-                        break 'batches;
-                    }
+                    // Leave the rest of the batch in the buffer; it is
+                    // parsed again once the client reads its replies.
+                    consumed = starts.get(i).map_or(parsed, |s| s.0);
+                    self.parser.reset();
+                    break 'batches;
                 }
                 commands += 1;
                 let (bytes, args) = args_of(i);
@@ -589,44 +410,6 @@ impl Conn {
             .total_commands
             .fetch_add(commands, Ordering::Relaxed);
         (status, consumed)
-    }
-
-    /// If too many reply bytes are waiting, try to send some.
-    fn make_room(&mut self) -> Status {
-        // With io_uring the core sends once this wake-up's commands ran.
-        if !self.uring && self.pending_output() >= MAX_PENDING_OUTPUT {
-            return self.flush();
-        }
-        Status::Open
-    }
-
-    /// Write as much pending output as the socket takes.
-    fn flush(&mut self) -> Status {
-        while self.sent < self.out.len() {
-            let Some(src) = self.out.get(self.sent..) else {
-                break;
-            };
-            match self.socket.write(src) {
-                Ok(0) => return Status::Close,
-                Ok(n) => self.sent += n,
-                Err(e) if e.kind() == ErrorKind::WouldBlock => return Status::Open,
-                Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                Err(_) => return Status::Close,
-            }
-        }
-        self.out.clear();
-        self.sent = 0;
-        if self.out.capacity() > SHRINK_ABOVE {
-            self.out = Vec::with_capacity(CHUNK);
-        }
-        Status::Open
-    }
-
-    fn flush_then_close(&mut self) -> Status {
-        if self.flush() == Status::Close || self.pending_output() == 0 {
-            return Status::Close;
-        }
-        Status::Open
     }
 }
 

@@ -3,13 +3,6 @@
 version = 4
 
 [[package]]
-name = "ferrite-io"
-version = "0.1.0"
-dependencies = [
- "libc",
-]
-
-[[package]]
 name = "ferrite-proto"
 version = "0.1.0"
 
@@ -17,9 +10,9 @@ version = "0.1.0"
 name = "ferrite-server"
 version = "0.1.0"
 dependencies = [
- "ferrite-io",
  "ferrite-proto",
  "ferrite-store",
+ "kinetio",
 ]
 
 [[package]]
@@ -27,7 +20,6 @@ name = "ferrite-store"
 version = "0.1.0"
 
 [[package]]
-name = "libc"
-version = "0.2.191"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+name = "kinetio"
+version = "0.2.0"
+source = "git+https://github.com/gsoultan/kinetio?branch=claude%2Fproject-thread-ko6m3g#1a2b3a13832035df43f617c400e8e8671a835150"
