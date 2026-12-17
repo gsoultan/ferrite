@@ -22,4 +22,4 @@ version = "0.1.0"
 [[package]]
 name = "kinetio"
 version = "0.2.0"
-source = "git+https://github.com/gsoultan/kinetio?branch=claude%2Fproject-thread-ko6m3g#c9f54ee76f652c372e5bfc082620fcc3468ba60b"
+source = "git+https://github.com/gsoultan/kinetio?branch=main#40ced537496a1c5717657bfac810e947fd55b7a4"
