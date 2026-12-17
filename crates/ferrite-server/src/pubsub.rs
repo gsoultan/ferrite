@@ -11,12 +11,12 @@
 //! `client-output-buffer-limit pubsub`.
 
 use std::collections::HashMap;
-use std::io::Write;
-use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use ferrite_proto::reply;
+
+use crate::wake::Wake;
 
 /// Undelivered message bytes a subscriber may hold before it is dropped.
 pub const MAILBOX_LIMIT: usize = 32 * 1024 * 1024;
@@ -25,18 +25,18 @@ fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The mail side of a core: mailboxes with new messages, and the socket
-/// that wakes the core.
+/// The mail side of a core: mailboxes with new messages, blocked
+/// connections to run again, and what wakes the core.
 #[derive(Debug)]
 pub struct CoreMail {
     pending: Mutex<Vec<Arc<Mailbox>>>,
     /// Blocked connections to run again: (slot, client id).
     ready: Mutex<Vec<(usize, u64)>>,
-    wake: Option<UnixStream>,
+    wake: Option<Arc<Wake>>,
 }
 
 impl CoreMail {
-    pub fn new(wake: Option<UnixStream>) -> Self {
+    pub fn new(wake: Option<Arc<Wake>>) -> Self {
         CoreMail {
             pending: Mutex::default(),
             ready: Mutex::default(),
@@ -45,8 +45,16 @@ impl CoreMail {
     }
 
     /// Mailboxes with messages, emptied.
+    #[cfg(test)]
     pub fn take(&self) -> Vec<Arc<Mailbox>> {
         std::mem::take(&mut *locked(&self.pending))
+    }
+
+    /// Swap the mailboxes with messages into `out` (cleared first), so
+    /// both lists keep their memory: no allocation once they have grown.
+    pub fn take_into(&self, out: &mut Vec<Arc<Mailbox>>) {
+        out.clear();
+        std::mem::swap(&mut *locked(&self.pending), out);
     }
 
     /// Have the core run the blocked command of `client` in `slot` again.
@@ -56,13 +64,21 @@ impl CoreMail {
     }
 
     /// Blocked connections to run again, emptied.
+    #[cfg(test)]
     pub fn take_ready(&self) -> Vec<(usize, u64)> {
         std::mem::take(&mut *locked(&self.ready))
     }
 
+    /// Swap the blocked connections to run again into `out` (cleared
+    /// first), as [`take_into`](Self::take_into) does.
+    pub fn take_ready_into(&self, out: &mut Vec<(usize, u64)>) {
+        out.clear();
+        std::mem::swap(&mut *locked(&self.ready), out);
+    }
+
     fn wake(&self) {
         if let Some(w) = &self.wake {
-            let _ = (&*w).write(&[2]);
+            w.wake();
         }
     }
 }

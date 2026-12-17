@@ -12,6 +12,10 @@ port 6380
 # epoll or kqueue), uring, or poll.
 # io auto
 
+# Microseconds an idle core keeps looking for new work before it sleeps.
+# Spinning answers back-to-back requests sooner; 0 uses the least CPU.
+# io-spin 50
+
 # Require clients to AUTH with this password.
 # requirepass change-me
 

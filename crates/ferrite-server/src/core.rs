@@ -1,63 +1,143 @@
-//! One event loop per core.
+//! One kinetio core per thread.
 //!
-//! A core owns its connections outright: it reads, runs commands and writes
-//! for them on its own thread, woken by its own epoll or kqueue instance.
-//! New connections arrive through an inbox and a wake-up socket.
+//! A core owns its connections outright: each connection is a task on its
+//! core that receives, runs commands and sends replies, through the core's
+//! own io_uring ring (or epoll or kqueue instance where io_uring is
+//! missing). kinetio batches every core's submissions into one system call
+//! per turn of its loop, and receives land in buffers from the core's pool,
+//! so a waiting connection holds no receive buffer at all.
+//!
+//! Each core also runs a mail task. The acceptor thread queues new
+//! connections for a core, and other cores queue pub/sub messages and
+//! blocked-client wake-ups, then wake that task; it hands each item to the
+//! connection's task.
 
-use std::io::{ErrorKind, Read, Write};
+use std::cell::{Cell, RefCell};
+use std::future::Future;
+use std::io::Write;
 use std::net::{SocketAddr, TcpStream};
-use std::os::fd::AsRawFd;
-use std::os::unix::net::UnixStream;
+use std::pin::pin;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
-use ferrite_io::{Events, Poller};
 use ferrite_proto::Frame;
+use kinetio::net::RecvStream;
 
-use crate::conn::{Conn, Status};
-use crate::pubsub::{CoreMail, Home};
+use crate::config::Io;
+use crate::conn::{Conn, Scratch, Status};
+use crate::pubsub::{CoreMail, Home, Mailbox};
 use crate::server::Server;
+use crate::wake::Wake;
 
-/// Token of the wake-up socket; connections use their slot index.
-const WAKER: usize = usize::MAX;
+/// While replies back up, keep at most this much unrun input before
+/// asking the kernel to stop receiving for the connection. TCP then
+/// pushes back on the client.
+const PAUSE_INPUT: usize = 256 * 1024;
 
-type Inbox = Arc<Mutex<Vec<(TcpStream, SocketAddr)>>>;
+/// Receive buffers per core, and their size. A connection holds one only
+/// while its commands run, so the pool is sized for one turn of the loop,
+/// not for the number of connections.
+const RECV_BUFFERS: usize = 64;
+const RECV_BUFFER_SIZE: usize = 32 * 1024;
+
+type Inbox = Mutex<Vec<(TcpStream, SocketAddr)>>;
+
+/// What the acceptor and the other cores share with one core.
+struct Shared {
+    inbox: Inbox,
+    wake: Arc<Wake>,
+    load: AtomicUsize,
+    /// Pub/sub messages and blocked-client wake-ups for this core.
+    mail: Arc<CoreMail>,
+}
 
 /// The acceptor's view of a core.
 pub struct Handle {
-    inbox: Inbox,
-    wake: UnixStream,
-    load: Arc<AtomicUsize>,
+    shared: Arc<Shared>,
 }
 
-/// Start core `id` on its own thread. With `uring`, the core uses
-/// io_uring, and falls back to epoll if its ring cannot be set up.
-pub fn spawn(id: usize, srv: Arc<Server>, uring: bool) -> std::io::Result<Handle> {
-    let (wake, wake_rx) = UnixStream::pair()?;
-    wake.set_nonblocking(true)?;
-    wake_rx.set_nonblocking(true)?;
-    let inbox: Inbox = Arc::default();
-    let load = Arc::new(AtomicUsize::new(0));
-    let mail = Arc::new(CoreMail::new(Some(wake.try_clone()?)));
-    let core = Core {
-        wake_rx,
-        inbox: Arc::clone(&inbox),
-        load: Arc::clone(&load),
-        srv,
-        mail,
-    };
-    // The backend is set up on the core's own thread (io_uring wants the
-    // thread that submits to be the one that made the ring); report back
-    // whether that worked.
-    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
+/// Start `threads` cores on the I/O interface `io`, each spinning up to
+/// `spin` for new work before it sleeps. Returns the cores'
+/// handles and the name of the interface they use, once every core runs.
+pub fn start(
+    threads: usize,
+    srv: &Arc<Server>,
+    io: Io,
+    spin: Duration,
+) -> std::io::Result<(Vec<Handle>, &'static str)> {
+    let threads = threads.max(1);
+    let shared: Vec<Arc<Shared>> = (0..threads)
+        .map(|_| {
+            let wake = Arc::new(Wake::default());
+            Arc::new(Shared {
+                inbox: Mutex::default(),
+                load: AtomicUsize::new(0),
+                mail: Arc::new(CoreMail::new(Some(Arc::clone(&wake)))),
+                wake,
+            })
+        })
+        .collect();
+    let builder = kinetio::Builder::new()
+        .workers(threads)
+        .driver(driver(io)?)
+        .buffer_ring(RECV_BUFFERS, RECV_BUFFER_SIZE)
+        // Like any other process, unless asked: no CPU pinning.
+        .pin_cores(false)
+        .spin(spin)
+        .on_io_error(|core, e| eprintln!("core {core}: I/O wait failed: {e}"));
+    // Each core reports the interface it got, or the run its error.
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(threads + 1);
+    let cores = shared.clone();
+    let srv = Arc::clone(srv);
     std::thread::Builder::new()
-        .name(format!("ferrite-core-{id}"))
-        .spawn(move || core.run(id, uring, &ready_tx))?;
-    ready_rx
-        .recv()
-        .map_err(|_| std::io::Error::other("core thread failed to start"))??;
-    Ok(Handle { inbox, wake, load })
+        .name("ferrite-cores".into())
+        .spawn(move || {
+            let tx = ready_tx.clone();
+            let run = builder.run(|id| {
+                core_main(
+                    id,
+                    cores.get(id).cloned(),
+                    Arc::clone(&srv),
+                    ready_tx.clone(),
+                )
+            });
+            if let Err(e) = run {
+                let _ = tx.send(Err(e));
+            }
+        })?;
+    let mut name = "";
+    for _ in 0..threads {
+        match ready_rx.recv() {
+            Ok(Ok(driver)) => name = driver,
+            Ok(Err(e)) => return Err(e),
+            Err(_) => return Err(std::io::Error::other("the cores failed to start")),
+        }
+    }
+    let handles = shared.into_iter().map(|shared| Handle { shared }).collect();
+    Ok((handles, name))
+}
+
+/// The kinetio driver for `--io`.
+fn driver(io: Io) -> std::io::Result<kinetio::DriverKind> {
+    Ok(match io {
+        Io::Auto => kinetio::DriverKind::Auto,
+        #[cfg(target_os = "linux")]
+        Io::Uring => kinetio::DriverKind::IoUring,
+        #[cfg(not(target_os = "linux"))]
+        Io::Uring => {
+            return Err(std::io::Error::other(
+                "io_uring is only on Linux; use --io auto or --io poll",
+            ));
+        }
+        #[cfg(target_os = "linux")]
+        Io::Poll => kinetio::DriverKind::Epoll,
+        #[cfg(not(target_os = "linux"))]
+        Io::Poll => kinetio::DriverKind::Kqueue,
+    })
 }
 
 /// Give `socket` to the core with the fewest open connections; `turn`
@@ -67,99 +147,162 @@ pub fn dispatch(cores: &[Handle], turn: usize, socket: TcpStream, peer: SocketAd
     let best = (0..n).map(|i| turn.wrapping_add(i) % n).min_by_key(|&i| {
         cores
             .get(i)
-            .map_or(usize::MAX, |c| c.load.load(Ordering::Relaxed))
+            .map_or(usize::MAX, |c| c.shared.load.load(Ordering::Relaxed))
     });
     let Some(core) = best.and_then(|i| cores.get(i)) else {
         return;
     };
-    core.load.fetch_add(1, Ordering::Relaxed);
-    core.inbox
+    let shared = &core.shared;
+    shared.load.fetch_add(1, Ordering::Relaxed);
+    shared
+        .inbox
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .push((socket, peer));
-    // One byte wakes the core. If its socket buffer is full, a wake-up is
-    // already pending, which is just as good.
-    let _ = (&core.wake).write(&[1]);
+    shared.wake.wake();
 }
 
-/// A wake-up that keeps a core busy this long is reported on stderr.
+/// A connection's batch of work that keeps its core busy this long is
+/// reported on stderr, at most once a second. It is measured on the
+/// coarse clock, which the expiry sweeper and the other cores advance, so
+/// a batch is seen as slow from about this long plus 100 ms.
 const SLOW_WAKE: Duration = Duration::from_millis(100);
 const SLOW_WAKE_REPORT_GAP: Duration = Duration::from_secs(1);
 
-/// What every backend of a core shares.
-pub struct Core {
-    wake_rx: UnixStream,
-    inbox: Inbox,
-    load: Arc<AtomicUsize>,
+/// One core's state, on its own thread.
+struct Core {
+    id: usize,
+    shared: Arc<Shared>,
     srv: Arc<Server>,
-    /// Pub/sub messages waiting for this core's connections.
-    mail: Arc<CoreMail>,
+    /// Buffers shared by every connection on this core.
+    scratch: RefCell<Scratch>,
+    /// Connections by slot; the slot is where pub/sub mail finds them.
+    conns: RefCell<Vec<Option<Rc<Link>>>>,
+    free: RefCell<Vec<usize>>,
+    slow_reported: Cell<Option<Instant>>,
 }
 
-type Ready = std::sync::mpsc::SyncSender<std::io::Result<()>>;
+/// What a connection's task shares with its core's mail task.
+struct Link {
+    conn: RefCell<Conn>,
+    /// The mail task changed the connection (new output, or a blocked
+    /// command ran again): the task must look.
+    kicked: Cell<bool>,
+    /// The connection must end (a subscriber fell too far behind).
+    kill: Cell<bool>,
+    waker: Cell<Option<Waker>>,
+}
+
+impl Link {
+    fn kick(&self) {
+        self.kicked.set(true);
+        if let Some(w) = self.waker.take() {
+            w.wake();
+        }
+    }
+
+    /// Whether the connection was kicked since the last call; if not, the
+    /// task is woken by the next kick.
+    fn poll_kick(&self, cx: &Context<'_>) -> bool {
+        if self.kicked.replace(false) {
+            return true;
+        }
+        let w = match self.waker.take() {
+            Some(w) if w.will_wake(cx.waker()) => w,
+            _ => cx.waker().clone(),
+        };
+        self.waker.set(Some(w));
+        false
+    }
+}
+
+async fn core_main(
+    id: usize,
+    shared: Option<Arc<Shared>>,
+    srv: Arc<Server>,
+    ready: SyncSender<std::io::Result<&'static str>>,
+) {
+    let Some(shared) = shared else {
+        let _ = ready.send(Err(std::io::Error::other("no such core")));
+        return;
+    };
+    let _ = ready.send(Ok(kinetio::stats().driver));
+    drop(ready);
+    let core = Rc::new(Core {
+        id,
+        shared,
+        srv,
+        scratch: RefCell::new(Scratch::new()),
+        conns: RefCell::default(),
+        free: RefCell::default(),
+        slow_reported: Cell::new(None),
+    });
+    // Reused lists: no allocation per wake-up once they have grown.
+    let mut inbox = Vec::new();
+    let mut mail = Vec::new();
+    let mut retry = Vec::new();
+    loop {
+        core.shared.wake.wait().await;
+        ferrite_store::clock::tick();
+        inbox.clear();
+        std::mem::swap(
+            &mut *core.shared.inbox.lock().unwrap_or_else(|e| e.into_inner()),
+            &mut inbox,
+        );
+        for (socket, peer) in inbox.drain(..) {
+            core.add(socket, peer);
+        }
+        core.shared.mail.take_into(&mut mail);
+        for mb in mail.drain(..) {
+            core.deliver(&mb);
+        }
+        core.shared.mail.take_ready_into(&mut retry);
+        for (slot, client) in retry.drain(..) {
+            core.retry(slot, client);
+        }
+    }
+}
 
 impl Core {
-    fn run(self, id: usize, uring: bool, ready: &Ready) {
-        #[cfg(target_os = "linux")]
-        if uring {
-            match ferrite_io::uring::Ring::new(ferrite_io::uring::Config::default()) {
-                Ok(ring) => {
-                    let _ = ready.send(Ok(()));
-                    return crate::uring_core::run(self, id, ring);
-                }
-                Err(e) => eprintln!("core {id}: io_uring unavailable ({e}); using epoll"),
-            }
-        }
-        let _ = uring;
-        let poller = match Poller::new().and_then(|p| {
-            p.register_readable(self.wake_rx.as_raw_fd(), WAKER)
-                .map(|()| p)
-        }) {
-            Ok(p) => p,
-            Err(e) => {
-                let _ = ready.send(Err(e));
-                return;
-            }
+    fn link(&self, slot: usize) -> Option<Rc<Link>> {
+        self.conns.try_borrow().ok()?.get(slot)?.clone()
+    }
+
+    /// Move pub/sub messages into a connection's output.
+    fn deliver(&self, mb: &Mailbox) {
+        let Some(link) = mb.slot().and_then(|slot| self.link(slot)) else {
+            return;
         };
-        let _ = ready.send(Ok(()));
-        PollCore {
-            core: self,
-            poller,
-            conns: Vec::new(),
-            free: Vec::new(),
+        let Ok(mut conn) = link.conn.try_borrow_mut() else {
+            return;
+        };
+        if conn.take_mail(mb) == Status::Close {
+            link.kill.set(true);
         }
-        .run(id);
+        drop(conn);
+        link.kick();
     }
 
-    /// Drain the wake-up socket and take the connections waiting in the
-    /// inbox. A connection pushed after the drain sends a new byte, so none
-    /// is missed.
-    pub fn take_inbox(&self) -> Vec<(TcpStream, SocketAddr)> {
-        let mut sink = [0u8; 64];
-        loop {
-            match (&self.wake_rx).read(&mut sink) {
-                Ok(0) => break,
-                Ok(_) => {}
-                Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                Err(_) => break,
-            }
+    /// Run a blocked command again.
+    fn retry(&self, slot: usize, client: u64) {
+        let Some(link) = self.link(slot) else {
+            return;
+        };
+        let (Ok(mut conn), Ok(mut scratch)) =
+            (link.conn.try_borrow_mut(), self.scratch.try_borrow_mut())
+        else {
+            return;
+        };
+        if conn.retry_blocked(&self.srv, &mut scratch, client) == Status::Close {
+            link.kill.set(true);
         }
-        std::mem::take(&mut *self.inbox.lock().unwrap_or_else(|e| e.into_inner()))
+        drop(conn);
+        link.kick();
     }
 
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub fn wake_fd(&self) -> std::os::fd::RawFd {
-        self.wake_rx.as_raw_fd()
-    }
-
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub fn srv(&self) -> &Server {
-        &self.srv
-    }
-
-    /// Admit a new connection, or turn it away (and say why). `uring`
-    /// connections stay blocking: io_uring waits for them itself.
-    pub fn admit(&self, mut socket: TcpStream, peer: SocketAddr, uring: bool) -> Option<Conn> {
+    /// Admit a new connection and start its task, or turn it away (and
+    /// say why).
+    fn add(self: &Rc<Self>, mut socket: TcpStream, peer: SocketAddr) {
         let stats = &self.srv.stats;
         stats.total_connections.fetch_add(1, Ordering::Relaxed);
         if let Some(reason) = refuse_reason(&self.srv, peer) {
@@ -169,198 +312,227 @@ impl Core {
             // Best effort; the socket is still blocking here and the reply
             // is small.
             let _ = socket.write_all(&out);
-            self.load.fetch_sub(1, Ordering::Relaxed);
-            return None;
-        }
-        if !uring && socket.set_nonblocking(true).is_err() {
-            self.load.fetch_sub(1, Ordering::Relaxed);
-            return None;
+            self.shared.load.fetch_sub(1, Ordering::Relaxed);
+            return;
         }
         let _ = socket.set_nodelay(true);
         stats.connected_clients.fetch_add(1, Ordering::Relaxed);
-        Some(Conn::new(socket, self.srv.new_session(peer), uring))
-    }
-
-    /// Where a connection in `slot` of this core receives pub/sub mail.
-    pub fn home(&self, slot: usize) -> Home {
-        Home {
-            mail: Arc::clone(&self.mail),
+        let (Ok(mut conns), Ok(mut free)) =
+            (self.conns.try_borrow_mut(), self.free.try_borrow_mut())
+        else {
+            self.closed();
+            return;
+        };
+        let slot = match free.pop() {
+            Some(slot) => slot,
+            None => {
+                conns.push(None);
+                conns.len() - 1
+            }
+        };
+        let mut conn = Conn::new(self.srv.new_session(peer));
+        conn.set_home(Home {
+            mail: Arc::clone(&self.shared.mail),
             slot,
+        });
+        let link = Rc::new(Link {
+            conn: RefCell::new(conn),
+            kicked: Cell::new(false),
+            kill: Cell::new(false),
+            waker: Cell::new(None),
+        });
+        if let Some(entry) = conns.get_mut(slot) {
+            *entry = Some(Rc::clone(&link));
         }
+        drop((conns, free));
+        let stream = kinetio::net::TcpStream::from(socket);
+        let core = Rc::clone(self);
+        // The task's handle is dropped, which detaches it: the task ends
+        // with its connection.
+        drop(kinetio::spawn(async move {
+            serve(&core, &link, &stream).await;
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+            drop(stream);
+            core.remove(slot);
+        }));
     }
 
-    /// Subscribers on this core with messages waiting.
-    pub fn take_mail(&self) -> Vec<Arc<crate::pubsub::Mailbox>> {
-        self.mail.take()
-    }
-
-    /// Blocked connections on this core to run again: (slot, client id).
-    pub fn take_ready(&self) -> Vec<(usize, u64)> {
-        self.mail.take_ready()
+    fn remove(&self, slot: usize) {
+        if let (Ok(mut conns), Ok(mut free)) =
+            (self.conns.try_borrow_mut(), self.free.try_borrow_mut())
+            && let Some(entry) = conns.get_mut(slot)
+            && entry.take().is_some()
+        {
+            free.push(slot);
+        }
+        self.closed();
     }
 
     /// Account for a connection that was admitted and is now gone.
-    pub fn closed(&self) {
-        self.load.fetch_sub(1, Ordering::Relaxed);
+    fn closed(&self) {
+        self.shared.load.fetch_sub(1, Ordering::Relaxed);
         self.srv
             .stats
             .connected_clients
             .fetch_sub(1, Ordering::Relaxed);
     }
 
-    /// A connection was admitted but could not be set up.
-    pub fn not_set_up(&self) {
-        self.closed();
-    }
-}
-
-/// Report a wake-up that kept a core busy long, at most once a second.
-pub struct SlowWakes {
-    last: Option<Instant>,
-}
-
-impl SlowWakes {
-    pub fn new() -> Self {
-        SlowWakes { last: None }
-    }
-
-    pub fn check(&mut self, id: usize, woke: Instant, events: usize) {
-        let took = woke.elapsed();
+    /// Report a batch of commands that kept this core busy long: every
+    /// client on the core waited meanwhile. `started` is the coarse clock
+    /// when it began; no system clock is read here.
+    fn check_slow(&self, started: Instant) {
+        let took = ferrite_store::clock::now().saturating_duration_since(started);
         if took >= SLOW_WAKE
             && self
-                .last
+                .slow_reported
+                .get()
                 .is_none_or(|t| t.elapsed() >= SLOW_WAKE_REPORT_GAP)
         {
-            self.last = Some(Instant::now());
+            self.slow_reported.set(Some(Instant::now()));
             eprintln!(
-                "core {id}: one wake-up took {} ms for {events} events",
-                took.as_millis(),
+                "core {}: one batch of commands took {} ms",
+                self.id,
+                took.as_millis()
             );
         }
     }
 }
 
-/// A core driven by epoll or kqueue readiness.
-struct PollCore {
-    core: Core,
-    poller: Poller,
-    /// Connections by slot; the slot index is the poll token.
-    conns: Vec<Option<Conn>>,
-    free: Vec<usize>,
+/// The receive side of a connection.
+struct Input<'a> {
+    stream: &'a kinetio::net::TcpStream,
+    /// Created once input is wanted; paused while enough input waits
+    /// unrun. Never dropped early: that would discard received data.
+    rx: Option<RecvStream<'a>>,
+    /// The peer closed, or receiving failed.
+    eof: bool,
 }
 
-impl PollCore {
-    fn run(mut self, id: usize) {
-        let mut events = Events::with_capacity(1024);
-        let mut ready: Vec<ferrite_io::Event> = Vec::with_capacity(1024);
-        // Buffers shared by every connection on this core.
-        let mut scratch = crate::conn::Scratch::new(true);
-        let mut slow = SlowWakes::new();
-        let mut mailed: Vec<usize> = Vec::new();
-        loop {
-            if let Err(e) = self.poller.wait(&mut events, None) {
-                eprintln!("core {id}: poll failed: {e}");
-                std::thread::sleep(std::time::Duration::from_millis(10));
-                continue;
-            }
-            // One clock read per wake-up serves every command in the batch.
-            ferrite_store::clock::tick();
-            let woke = Instant::now();
-            ready.clear();
-            ready.extend(events.iter());
-            for ev in &ready {
-                if ev.token == WAKER {
-                    for (socket, peer) in self.core.take_inbox() {
-                        self.add(socket, peer);
-                    }
-                    for mb in self.core.take_mail() {
-                        let Some(slot) = mb.slot() else { continue };
-                        let Some(Some(conn)) = self.conns.get_mut(slot) else {
-                            continue;
-                        };
-                        if conn.take_mail(&mb) == Status::Close {
-                            self.close(slot);
-                        } else {
-                            mailed.push(slot);
-                        }
-                    }
-                    for (slot, client) in self.core.take_ready() {
-                        let Some(Some(conn)) = self.conns.get_mut(slot) else {
-                            continue;
-                        };
-                        if conn.retry_blocked(&self.core.srv, &mut scratch, client) == Status::Close
-                        {
-                            self.close(slot);
-                        } else {
-                            mailed.push(slot);
-                        }
-                    }
-                    continue;
-                }
-                let Some(Some(conn)) = self.conns.get_mut(ev.token) else {
-                    continue;
-                };
-                if conn.on_ready(&self.core.srv, &mut scratch, ev.readable, ev.writable)
-                    == Status::Close
-                {
-                    self.close(ev.token);
-                }
-            }
-            // All commands of this wake-up have run; now send the replies.
-            for ev in &ready {
-                if ev.token == WAKER {
-                    continue;
-                }
-                let Some(Some(conn)) = self.conns.get_mut(ev.token) else {
-                    continue;
-                };
-                if conn.finish_wake() == Status::Close {
-                    self.close(ev.token);
-                }
-            }
-            for slot in mailed.drain(..) {
-                if let Some(Some(conn)) = self.conns.get_mut(slot)
-                    && conn.finish_wake() == Status::Close
-                {
-                    self.close(slot);
-                }
-            }
-            // Every client on this core waited while this wake-up ran.
-            slow.check(id, woke, ready.len());
-        }
-    }
-
-    fn add(&mut self, socket: TcpStream, peer: SocketAddr) {
-        let Some(mut conn) = self.core.admit(socket, peer, false) else {
-            return;
-        };
-        let slot = match self.free.pop() {
-            Some(slot) => slot,
-            None => {
-                self.conns.push(None);
-                self.conns.len() - 1
-            }
-        };
-        conn.set_home(self.core.home(slot));
-        if self.poller.register(conn.fd(), slot).is_err() {
-            self.free.push(slot);
-            self.core.not_set_up();
-            return;
-        }
-        if let Some(entry) = self.conns.get_mut(slot) {
-            *entry = Some(conn);
-        }
-    }
-
-    fn close(&mut self, slot: usize) {
-        if let Some(entry) = self.conns.get_mut(slot)
-            && let Some(conn) = entry.take()
-        {
-            let _ = self.poller.deregister(conn.fd());
+impl Input<'_> {
+    /// Receive what has arrived and run its commands. Ready once something
+    /// was received (or the input ended); pending when nothing is there.
+    fn pump(&mut self, core: &Core, link: &Link, cx: &mut Context<'_>) -> Poll<()> {
+        let mut progress = false;
+        while !self.eof {
+            let Ok(conn) = link.conn.try_borrow() else {
+                break;
+            };
+            let wants = conn.wants_input();
+            let buffered = conn.buffered();
             drop(conn);
-            self.free.push(slot);
-            self.core.closed();
+            let pause = !wants && buffered >= PAUSE_INPUT;
+            match &mut self.rx {
+                // Replies back up and enough input waits: stop receiving.
+                // Pausing (not dropping) keeps what the kernel already
+                // took; it is still read below.
+                Some(rx) if pause && !rx.is_paused() => rx.pause(),
+                Some(rx) if !pause && rx.is_paused() => rx.resume(),
+                None if pause => break,
+                _ => {}
+            }
+            let rx = match &mut self.rx {
+                Some(rx) => rx,
+                None if wants => match self.stream.recv_stream() {
+                    Ok(rx) => self.rx.insert(rx),
+                    Err(_) => {
+                        self.eof = true;
+                        progress = true;
+                        break;
+                    }
+                },
+                None => break,
+            };
+            let data = match rx.poll_next(cx) {
+                Poll::Pending => break,
+                Poll::Ready(Some(Ok(data))) if !data.is_empty() => data,
+                Poll::Ready(_) => {
+                    self.eof = true;
+                    progress = true;
+                    break;
+                }
+            };
+            progress = true;
+            ferrite_store::clock::tick();
+            let started = ferrite_store::clock::now();
+            let (Ok(mut conn), Ok(mut scratch)) =
+                (link.conn.try_borrow_mut(), core.scratch.try_borrow_mut())
+            else {
+                break;
+            };
+            if conn.feed(&core.srv, &mut scratch, &data) == Status::Close {
+                link.kill.set(true);
+            }
+            drop((conn, scratch, data));
+            core.check_slow(started);
+            if link.kill.get() {
+                break;
+            }
         }
+        if progress {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    }
+}
+
+/// Serve one connection until it ends.
+async fn serve(core: &Core, link: &Link, stream: &kinetio::net::TcpStream) {
+    let srv = &*core.srv;
+    let mut input = Input {
+        stream,
+        rx: None,
+        eof: false,
+    };
+    loop {
+        if link.kill.get() {
+            return;
+        }
+        let out = {
+            let (Ok(mut conn), Ok(mut scratch)) =
+                (link.conn.try_borrow_mut(), core.scratch.try_borrow_mut())
+            else {
+                return;
+            };
+            // Commands held back while replies backed up.
+            if conn.resume(srv, &mut scratch) == Status::Close {
+                return;
+            }
+            if conn.finished() {
+                return;
+            }
+            conn.take_output()
+        };
+        if let Some(out) = out {
+            let len = out.len();
+            // Keep receiving (up to `PAUSE_INPUT`) while the replies go out.
+            let mut write = pin!(stream.write_all(out));
+            let (res, buf) = std::future::poll_fn(|cx| {
+                let _ = input.pump(core, link, cx);
+                let _ = link.poll_kick(cx);
+                write.as_mut().poll(cx)
+            })
+            .await;
+            if res.is_err() {
+                return;
+            }
+            if let Ok(mut conn) = link.conn.try_borrow_mut() {
+                // `write_all` sent everything; this keeps the buffer.
+                let _ = conn.sent(buf, len);
+            }
+            continue;
+        }
+        if input.eof {
+            return;
+        }
+        // Wait for input or for the mail task.
+        std::future::poll_fn(|cx| {
+            if link.poll_kick(cx) {
+                return Poll::Ready(());
+            }
+            input.pump(core, link, cx)
+        })
+        .await;
     }
 }
 
